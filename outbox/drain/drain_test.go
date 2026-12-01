@@ -49,6 +49,12 @@ type fakeDead struct {
 	ids      []int64
 }
 
+func (f *fakeStore) claimCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.claims
+}
+
 func (f *fakeStore) Claim(_ context.Context, _ *gorm.DB, q *obstore.ClaimQuery) ([]*message.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -603,7 +609,7 @@ func TestFanoutAndNonBlocking(t *testing.T) {
 	d.wg.Wait()
 }
 
-// TestDrainerDeleteAndRetryStoreErrors 验证写回删除和退避失败时只上报 OnStoreError，不中断本轮。
+// TestDrainerDeleteAndRetryStoreErrors 验证写回删除和退避失败时只记错误日志，不中断本轮。
 func TestDrainerDeleteAndRetryStoreErrors(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -803,4 +809,185 @@ func TestDrainerSingleRowFailuresAreIsolated(t *testing.T) {
 			t.Fatalf("dead = %+v", store.dead)
 		}
 	})
+}
+
+// TestDrainerSubscriberWakesWorker 验证 WithSubscriber 接线后，通知能把睡在 IdleInterval 里的 worker 叫醒。
+func TestDrainerSubscriberWakesWorker(t *testing.T) {
+	store := &fakeStore{}
+	mem := notify.NewMemoryNotifySubscriber()
+	cfg := drainerCfg("orders_outbox")
+	cfg.Workers = 1
+	cfg.IdleInterval = time.Hour
+	d, err := newDrainer(cfg, nil, store,
+		publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }),
+		WithSubscriber(mem))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-d.ready
+
+	// 第一轮领取后 worker 会睡 1 小时；此时唤醒应立刻触发第二次领取。
+	waitForClaims(t, store, 1)
+	if err := mem.Notify(context.Background(), cfg.Table); err != nil {
+		t.Fatal(err)
+	}
+	waitForClaims(t, store, 2)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run 未及时退出")
+	}
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDrainerCloseCanceledContext 验证 Close 的等待受调用方 ctx 约束。
+func TestDrainerCloseCanceledContext(t *testing.T) {
+	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
+		publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	<-d.ready
+
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	closeCancel()
+	if err := d.Close(closeCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close(canceled ctx) = %v, want context.Canceled", err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run 未及时退出")
+	}
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatalf("Close 应幂等成功: %v", err)
+	}
+}
+
+// TestDrainerSleepOrWake 验证有/无订阅通道时定时器、ctx 与唤醒通道的三条路径。
+func TestDrainerSleepOrWake(t *testing.T) {
+	for _, d := range []*Drainer{
+		{},
+		{wakeChs: []chan struct{}{make(chan struct{}, 1)}},
+	} {
+		if !d.sleepOrWake(context.Background(), time.Millisecond, 0) {
+			t.Fatal("定时器到期应返回 true")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if d.sleepOrWake(ctx, time.Hour, 0) {
+			t.Fatal("ctx 取消应返回 false")
+		}
+	}
+
+	d := &Drainer{wakeChs: []chan struct{}{make(chan struct{}, 1)}}
+	d.wakeChs[0] <- struct{}{}
+	if !d.sleepOrWake(context.Background(), time.Hour, 0) {
+		t.Fatal("唤醒通道有信号时应立即返回 true")
+	}
+}
+
+// TestDrainerFanoutStopsOnClosedSource 验证唤醒源关闭时 fanout 退出，不泄漏 goroutine。
+func TestDrainerFanoutStopsOnClosedSource(t *testing.T) {
+	d := &Drainer{wakeChs: []chan struct{}{make(chan struct{}, 1)}}
+	src := make(chan struct{})
+	d.wg.Add(1)
+	go d.fanout(context.Background(), src)
+	close(src)
+
+	finished := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("源通道关闭后 fanout 未退出")
+	}
+}
+
+func waitForClaims(t *testing.T, store *fakeStore, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for store.claimCount() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("Claim 次数 = %d, want >= %d", store.claimCount(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestDrainerCloseStopsRun 验证 Close 主动停机时 Run 返回 context.Canceled。
+func TestDrainerCloseStopsRun(t *testing.T) {
+	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
+		publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.Run(context.Background()) }()
+	<-d.ready
+
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close 后 Run 未返回")
+	}
+}
+
+// TestDrainerCanceledContext 验证父 ctx 已取消时 Run 立即返回 ctx.Err()。
+func TestDrainerCanceledContext(t *testing.T) {
+	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
+		publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := d.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run(canceled ctx) = %v, want context.Canceled", err)
+	}
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+}
+
+// TestDrainerFullBatchSuccessNoSleep 验证满批且全成功时立即进入下一轮，不等待 IdleInterval。
+func TestDrainerFullBatchSuccessNoSleep(t *testing.T) {
+	store := &fakeStore{msgs: []*message.Message{{ID: 1, Route: "r", Attempts: 1}}}
+	cfg := drainerCfg("orders_outbox")
+	cfg.BatchSize = 1
+	cfg.Workers = 1
+	cfg.IdleInterval = time.Hour
+	d, err := newDrainer(cfg, nil, store,
+		publish.PublishFunc(func(context.Context, []*message.Message) []error { return []error{nil} }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_ = d.Run(ctx)
+	if got := store.claimCount(); got < 2 {
+		t.Fatalf("Claim 次数 = %d, 满批成功后应立即再领取", got)
+	}
 }

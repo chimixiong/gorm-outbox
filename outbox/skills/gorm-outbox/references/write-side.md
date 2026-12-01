@@ -31,9 +31,11 @@ w, err := write.NewWriter(&write.Config{
 if err := w.Migrate(db); err != nil {
 	return fmt.Errorf("outbox 建表失败: %w", err)
 }
+```
 
 `Migrate` 就是 GORM `AutoMigrate`，不是并发安全的，本库不提供迁移锁。多实例同时跑可能撞上
-`Duplicate key name` 之类的 DDL 错误，所以必须单点执行。InnoDB、索引与列结构由调用方保证。
+`Duplicate key name` 之类的 DDL 错误，所以必须单点执行。新表会同时创建 `idx_outbox_claim`；
+已有表会补齐缺失的列与索引，但不修改已有索引定义。InnoDB 与手工列变更由调用方负责。
 
 ## 事务内写入
 

@@ -19,14 +19,14 @@ Drainer 异步投递。只绑定 MySQL 8.0+ 与 GORM，核心包不引入任何�
   序列化后不超过 8 KiB。`scheduled_at` 不写入，由数据库默认值生成首投时间。
 - `Notify(ctx)` 在事务提交后宣告新消息，可选 `WithNotifier` 注入；失败只记限流日志，
   不影响写入与正确性。
-- `Migrate(db)` 建表并补齐缺失结构，可重复执行；不提供迁移锁，需由发布任务或单实例执行。
-  InnoDB、索引与列结构由调用方保证。
+- `Migrate(db)` 建表并创建 `idx_outbox_claim` 索引；对已有表补齐缺失的列与索引。可重复执行；
+  不提供迁移锁，需由发布任务或单实例执行。它不修改已有索引定义；InnoDB 与手工列变更由调用方负责。
 - `Requeue(ctx, db, ids...)` 把空闲死信放回待投递；带租约的死信拒绝重放。
 
 ### 投递侧（outbox/drain）
 
 - `NewDrainer(cfg, db, publisher)` 构造 `Drainer`，它按 `Config.Table` 自己绑定 SQL 层。
-  `Run` 阻塞、`Close` 幂等、两者可并发，`RunOnce` / `RunOnceRoute` 用于测试与手工排空。
+  `Run` 阻塞、`Close` 幂等并停止 `Run`（应在 `Run` 启动后调用，启动前是空操作），`RunOnce` / `RunOnceRoute` 用于测试与手工排空。
 - 领取：`FOR UPDATE SKIP LOCKED` 加租约，`attempts` 在领取时自增并作为写回的栅栏值；
   截止时间在数据库时钟上计算，不用应用时钟。`headers` 假定由本库写入，用户改表导致的结构变化由用户负责。
 - 写回：成功即删；可重试失败按指数退避加 equal jitter 延后；永久失败或达到

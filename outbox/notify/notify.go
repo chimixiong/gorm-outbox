@@ -28,7 +28,9 @@ type NotifySubscriber interface {
 // MemoryNotifySubscriber 是进程内实现：同时满足 Notifier 与 Subscriber。
 // 用于测试，或写入方与投递方在同一进程时。
 type MemoryNotifySubscriber struct {
-	mu   sync.Mutex
+	// mu 保护 subs。
+	mu sync.Mutex
+	// subs 按表保存容量 1 的通道。
 	subs map[string]chan struct{}
 }
 

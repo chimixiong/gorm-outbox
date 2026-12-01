@@ -29,7 +29,7 @@ type storeAPI interface {
 var _ storeAPI = (*store.Store)(nil)
 
 // Drainer 领取本表的消息、交给 Publisher、按结果写回。
-// 框架无关：Run 阻塞、Close 幂等、两者可并发。
+// Run 阻塞，Close 幂等并停止 Run；Close 应在 Run 启动后调用。
 type Drainer struct {
 	// cfg 是 Validate 后的投递配置指针；构造后调用方不应再修改。
 	cfg *Config
@@ -173,7 +173,7 @@ func (d *Drainer) Run(ctx context.Context) error {
 	return runCtx.Err()
 }
 
-// Close 停止投递并等待在途轮次结束。幂等；可与 Run 并发调用。
+// Close 停止投递并等待在途轮次结束。幂等；Run 未启动时是空操作，建议在 Run 启动后调用。
 //
 // 不做停机前强制排空：未写回结果的行仍持有租约，过期后会被下一个进程领走。
 func (d *Drainer) Close(ctx context.Context) error {
@@ -310,7 +310,7 @@ func (d *Drainer) logStoreError(ctx context.Context, workerID int, err error) {
 	}
 }
 
-// logPublishFailure 记一条单条投递失败日志；条数上限由 publish 每轮最多 5 条控制。
+// logPublishFailure 记一条消息的投递失败日志；条数上限由 publish 每轮最多 5 条控制。
 func (d *Drainer) logPublishFailure(msg *message.Message, err error) {
 	d.logger.Warn("outbox: 消息投递失败", "table", d.cfg.Table, "id", msg.ID, "route", msg.Route, "attempts", msg.Attempts, "error", err)
 }

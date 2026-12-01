@@ -4,7 +4,9 @@ package message
 // Header 消息头。键值都是字符串，便于落 JSON 列、也便于跨协议映射。
 // 同一 key 可以出现多次，顺序保留；HTTP 适配器使用 Add，Kafka 头也保留重复。
 type Header struct {
-	Key   string `json:"key"`
+	// Key 是消息头键。
+	Key string `json:"key"`
+	// Value 是消息头值。
 	Value string `json:"value"`
 }
 

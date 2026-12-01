@@ -21,7 +21,7 @@ import (
 type Writer struct {
 	// cfg 是已校验的写入配置；构造后调用方不应再修改它。
 	cfg *Config
-	// st 是 SQL 出口（插入行）；tx 每次由调用方传入。
+	// st 是 SQL 出口（插入行）；事务句柄由调用方在每次调用时传入。
 	st *store.Store
 	// notifier 可选的写后唤醒实现；nil 表示只写库、不通知。
 	notifier notify.Notifier

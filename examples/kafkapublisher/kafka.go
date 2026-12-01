@@ -15,9 +15,14 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+// producer 是 Publish 需要的最小 franz-go 能力，*kgo.Client 天然满足。
+type producer interface {
+	Produce(ctx context.Context, r *kgo.Record, promise func(*kgo.Record, error))
+}
+
 // Publisher 把 msg.Route 当 topic、msg.Payload 当 value，并透传 outbox-id 与消息头。
 type Publisher struct {
-	client *kgo.Client
+	client producer
 }
 
 // New 用已有的 kgo.Client 构造 Publisher。
@@ -25,7 +30,7 @@ func New(client *kgo.Client) *Publisher {
 	return &Publisher{client: client}
 }
 
-// Publish 逐条 ProduceAsync，等待全部回执后按原下标返回错误。
+// Publish 逐条 Produce，等待全部回执后按原下标返回错误。
 func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []error {
 	errs := make([]error, len(msgs))
 	var wg sync.WaitGroup

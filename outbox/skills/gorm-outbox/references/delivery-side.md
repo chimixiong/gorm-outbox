@@ -12,7 +12,7 @@ d, err := drain.NewDrainer(&drain.Config{
 ```
 
 - `cfg`、`db`、`publisher` 都不能为 nil；`cfg` 会被补默认值并校验。
-- `db` 必须是 MySQL；非 MySQL 连接在构造时直接报错。
+- `db` 必须是 MySQL；库不做 dialector 预检，非 MySQL 连接在真正执行 MySQL 专用语句时报错。
 - Drainer 按 `Config.Table` 自建 SQL 层，调用方不需要、也不能构造 `internal/store`。
 - `Route` 必填，≤ 128 字符；一个 Drainer 只领取一个 route。
 - 一个进程可以跑多个 Drainer（不同 route 或不同表），各自 `Run` 在一个 goroutine 里。
@@ -59,7 +59,8 @@ if err := d.Close(closeCtx); err != nil {
 ```
 
 - `Run(ctx)` 阻塞；父 ctx 取消返回 `ctx.Err()`，`Close` 主动停机返回 `context.Canceled`。
-- `Run` 只能调用一次，返回后调 `Close`；`Close` 幂等，可与 `Run` 并发调用。
+- `Run` 只能调用一次，返回后调 `Close`；`Close` 幂等，但 Run 未启动时是空操作，
+  应在 `Run` 启动后调用。
 - `Close` 等待在途轮次结束，但不强制排空：未写回结果的行仍持有租约，过期后由下一个进程领取。
   因此停机时**不要**只取消 `Run` 的 ctx 就退出，也不要用被取消的 ctx 调 `Close`。
 - 下游故障、Publisher 报错、数据库写回失败都不会让 `Run` 返回，只影响延迟。
@@ -100,7 +101,7 @@ for _, route := range routes {
 - 退避是指数 + equal jitter：`base, 2*base, 4*base ...` 封顶 `BackoffMax`，实际等待落在 `[d/2, d)`。
 - 写回带 `attempts` 栅栏：租约被别的实例抢走后，旧写回自然 0 行生效。
 - 可重试失败与死信逐条写回；单条 attempts 栅栏未命中或写回失败不影响同批其他消息。
-- 写回失败不回滚已完成的投递，也不在本轮重试写回；只上报 `OnStoreError`，等租约过期后重新领取。
+- 写回失败不回滚已完成的投递，也不在本轮重试写回；只按 `StoreLogInterval` 记错误日志，等租约过期后重新领取。
   "投递成功但删除失败"会产生重复投递，这是 at-least-once 的预期。
 - Claim 时 `attempts` 自增，进程崩溃也算一次；滚动发布通常只消耗几次，崩溃循环会快速推高 attempts。
 - `headers` 假定由本库写入；用户自行改表导致结构变化时 `Claim` 直接报错，库不校验也不修复。

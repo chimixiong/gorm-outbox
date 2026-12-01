@@ -23,22 +23,33 @@ func init() {
 // 注意：这里的 tag 含 MySQL 物理类型（type:blob / type:json），本库只支持 MySQL。
 //
 // 表名不在模型上固定：建表与读写都通过 db.Table(实际表名) 覆盖，
-// 由 Migrate / NewWriter / NewStore 保证（它们会先校验表名）。
+// 表名由 NewStore 统一校验。
 //
 // TableName 返回 "outbox" 是故意的绊线：万一某处漏了 .Table()，
 // 会立刻报 table outbox doesn't exist，而不是悄悄写到一张没人投递的表里。
 type Model struct {
-	ID          int64            `gorm:"not null;primarykey;autoIncrement;comment:消息 ID"`
-	Route       string           `gorm:"not null;size:128;index:idx_outbox_claim,priority:1;comment:目的地"`
-	Payload     []byte           `gorm:"not null;type:blob;comment:消息体"`
-	Headers     []message.Header `gorm:"type:json;serializer:json;comment:消息头"`
-	Attempts    int32            `gorm:"not null;default:0;comment:已领取次数"`
-	ScheduledAt time.Time        `gorm:"not null;default:CURRENT_TIMESTAMP(3);index:idx_outbox_claim,priority:3;comment:可投递时间"`
-	LockedUntil *time.Time       `gorm:"comment:领取租约到期，NULL=空闲"`
-	LastError   *string          `gorm:"size:512;comment:最近一次投递失败原因"`
-	DeadAt      *time.Time       `gorm:"index:idx_outbox_claim,priority:2;comment:死信时间，NULL=未死信"`
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// ID 是自增主键，消费端可用于去重或重组顺序。
+	ID int64 `gorm:"not null;primarykey;autoIncrement;comment:消息 ID"`
+	// Route 是目的地，Drainer 按它领取。
+	Route string `gorm:"not null;size:128;index:idx_outbox_claim,priority:1;comment:目的地"`
+	// Payload 是消息体。
+	Payload []byte `gorm:"not null;type:blob;comment:消息体"`
+	// Headers 是 JSON 消息头。
+	Headers []message.Header `gorm:"type:json;serializer:json;comment:消息头"`
+	// Attempts 是领取次数，Claim 时自增，作为写回栅栏。
+	Attempts int32 `gorm:"not null;default:0;comment:已领取次数"`
+	// ScheduledAt 是下次可投递时间。
+	ScheduledAt time.Time `gorm:"not null;default:CURRENT_TIMESTAMP(3);index:idx_outbox_claim,priority:3;comment:可投递时间"`
+	// LockedUntil 是领取租约到期时间，nil 表示空闲。
+	LockedUntil *time.Time `gorm:"comment:领取租约到期，NULL=空闲"`
+	// LastError 是最近一次投递失败原因。
+	LastError *string `gorm:"size:512;comment:最近一次投递失败原因"`
+	// DeadAt 是死信时间，nil 表示未死信。
+	DeadAt *time.Time `gorm:"index:idx_outbox_claim,priority:2;comment:死信时间，NULL=未死信"`
+	// CreatedAt 是行创建时间。
+	CreatedAt time.Time
+	// UpdatedAt 是行更新时间。
+	UpdatedAt time.Time
 }
 
 // TableName 是故意设置的绊线，见类型注释。

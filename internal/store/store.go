@@ -53,9 +53,9 @@ type ClaimQuery struct {
 	// Route 为空表示本表所有 route。只用于一次性排空或补投（公开入口是 Drainer.RunOnceRoute）。
 	// Claim 不是只读查询：它会打租约并把 attempts 加 1，绝不能拿来做巡检。
 	Route string
-	// Limit 单次领取的最大行数，必须大于 0；Drainer 侧使用 Config.BatchSize。
+	// Limit 是单次领取的最大行数，必须大于 0；Drainer 侧使用 Config.BatchSize。
 	Limit int
-	// Lease 领取后的独占时长，必须大于 PublishTimeout。
+	// Lease 是领取后的独占时长，必须大于 0；Drainer 还要求它大于 PublishTimeout。
 	Lease time.Duration
 }
 
@@ -131,7 +131,7 @@ func (s *Store) Claim(ctx context.Context, db *gorm.DB, q *ClaimQuery) ([]*messa
 }
 
 // Delete 删除已成功投递的行，返回影响行数。
-// 不加 attempts 栅栏：删除是幂等的，多删 0 行无副作用。
+// 不加 attempts 栅栏：删除是幂等的，重复执行无副作用。
 func (s *Store) Delete(ctx context.Context, db *gorm.DB, ids []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -196,7 +196,7 @@ func (s *Store) Requeue(ctx context.Context, db *gorm.DB, ids []int64) (int64, e
 }
 
 // idIn 生成 id IN 条件。clause.IN 对单值退化为等值条件，对空切片生成恒假条件；
-// 语义比 clause.Eq 传入切片更明确，后者只是碰巧对切片做了 IN 展开。
+// 语义比 clause.Eq 传入切片更明确，后者依赖类型分支做 IN 展开。
 func idIn(ids []int64) clause.Expression {
 	values := make([]any, len(ids))
 	for i, id := range ids {
@@ -232,7 +232,7 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n])
 }
 
-// shiftTimeSQL 生成当前时刻加 ? 微秒的表达式，参数单位固定为微秒。
+// shiftTimeSQL 是当前时刻加 ? 微秒的 SQL 表达式，参数单位固定为微秒。
 const shiftTimeSQL = "DATE_ADD(NOW(3), INTERVAL ? MICROSECOND)"
 
 // quoteIdent 给标识符加 MySQL 反引号。表名已过白名单校验。

@@ -48,10 +48,20 @@ func TestEachAndInvalidHeaders(t *testing.T) {
 	spanID, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
 	valid := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
-	msg := &message.Message{Headers: []message.Header{{Key: "TrAcEpArEnT", Value: valid}}}
+	msg := &message.Message{Headers: []message.Header{
+		{Key: "other", Value: "ignored"},
+		{Key: "TrAcEpArEnT", Value: valid},
+	}}
 	got := trace.SpanContextFromContext(Each(context.Background(), msg))
 	if got.TraceID() != traceID || got.SpanID() != spanID || !got.IsSampled() {
 		t.Fatalf("Each 恢复失败: %v", got)
+	}
+
+	unsampled := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+	sc := trace.SpanContextFromContext(ContextWithHeaders(context.Background(),
+		[]message.Header{{Key: "traceparent", Value: unsampled}}))
+	if !sc.IsValid() || sc.IsSampled() {
+		t.Fatalf("flags=00 应恢复为未采样: %v", sc)
 	}
 
 	for _, bad := range []string{

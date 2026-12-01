@@ -26,14 +26,14 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 | `dead_at` | 死信标记；死信行的 `scheduled_at` 由数据库时钟推到 100 年后 |
 | `created_at` / `updated_at` | 时间戳 |
 
-索引：`idx_outbox_claim(route, dead_at, scheduled_at)`；时间列都是 `datetime(3)`。旧表需要手工重建 Claim 索引并删除旧 `idx_outbox_dead`；`Migrate` 不检查或修改已有索引。
+索引：`idx_outbox_claim(route, dead_at, scheduled_at)`；时间列都是 `datetime(3)`。旧表需要手工重建 Claim 索引并删除旧 `idx_outbox_dead`；`Migrate` 会补建缺失索引，但不修改已有索引定义。
 表名必须匹配 `^[a-z][a-z0-9_]{0,63}$` 并以 `_outbox` 结尾。
 
 ## 上线与升级
 
 | 动作 | 谁执行 | 说明 |
 | --- | --- | --- |
-| `Writer.Migrate(db)` | 发布任务 / 迁移 job / 单实例 | 建表、补缺失列；可重复执行，但**没有迁移锁**，不能每个实例都跑 |
+| `Writer.Migrate(db)` | 发布任务 / 迁移 job / 单实例 | 建表并创建 `idx_outbox_claim`、补缺失列与索引；可重复执行，但**没有迁移锁**，不能每个实例都跑 |
 
 - 多实例同时 `Migrate` 可能撞 `Duplicate key name` 等 DDL 错误，必须单点。
 - DSN 必须 `parseTime=True`；`loc` 与 MySQL 会话时区一致。首投时间用数据库时钟，但读取
@@ -87,7 +87,7 @@ SELECT COUNT(*) AS dead FROM orders_outbox WHERE dead_at IS NOT NULL;
 | --- | --- | --- |
 | `due_age_seconds`（最早未锁定到期行等了多久） | **主告警** | 直接反映投递延迟，唯一必需信号 |
 | `pending_due` | 次要 | 量大但很快清空不必告警；结合 due_age |
-| `dead > 0` | 告警 | 死信不会自动恢复，必须人工处理；Drainer 也会每个巡检周期打 Error 日志 |
+| `dead > 0` | 告警 | 死信不会自动恢复，必须人工处理；写死信成功时 Drainer 会逐条打 Error 日志 |
 | 总行数 / 最早 `created_at` | **不要告警** | 包含未来才到期的退避行，指标长期偏高，会掩盖真实积压 |
 | `pending_due` 含 `locked` | 注意口径 | 已领取未写回的行也算到期；"还没人领"要减 `locked` |
 

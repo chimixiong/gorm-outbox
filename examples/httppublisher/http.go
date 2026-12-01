@@ -17,6 +17,7 @@ import (
 
 // Publisher 把 msg.Route 当 URL、msg.Payload 当请求体投递，并带上 outbox-id 头。
 type Publisher struct {
+	// Client 是 HTTP 客户端；New 会为 nil 填入 http.DefaultClient。
 	Client *http.Client
 }
 

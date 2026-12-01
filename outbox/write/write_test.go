@@ -185,6 +185,19 @@ func TestWriterInsertNilMessage(t *testing.T) {
 	}
 }
 
+// TestWriterInsertValidatesAllBeforeWrite 验证批量 Insert 先校验全部消息，任一非法时不碰数据库。
+func TestWriterInsertValidatesAllBeforeWrite(t *testing.T) {
+	w, err := NewWriter(&Config{Table: "orders_outbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := message.NewMessage([]byte("x"), message.WithRoute("r"))
+	// fakeTx 的 ConnPool 为 nil，一旦执行 SQL 会 panic；非法批次必须在写库前返回。
+	if err := w.Insert(context.Background(), fakeTx(), valid, nil); err == nil {
+		t.Fatal("包含 nil Message 的批次应报错")
+	}
+}
+
 // TestWriterMessageValidation 验证 route、payload、headers 的校验和边界。
 func TestWriterMessageValidation(t *testing.T) {
 	w, err := NewWriter(&Config{Table: "orders_outbox", MaxPayload: 4})
@@ -349,7 +362,7 @@ func TestWriterInsert(t *testing.T) {
 		}
 	}
 
-	// 显式事务并在提交后 Notify，InTx 便利封装已移除。
+	// 显式事务并在提交后 Notify。
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return w.Insert(ctx, tx, message.NewMessage([]byte("z"), message.WithRoute("r")))
 	}); err != nil {
@@ -423,7 +436,7 @@ func TestWriterMigrate(t *testing.T) {
 	}
 }
 
-// TestWriterRequeue 是集成测试：死信可被重放回待投递，带租约的死信被拒绝。
+// TestWriterRequeue 是集成测试：死信可被重放回待投递，带租约的死信被拒绝，ctx 取消时返回错误且不通知。
 func TestWriterRequeue(t *testing.T) {
 	db, table := setupTable(t)
 	notifier := &captureNotifier{}
@@ -468,6 +481,15 @@ func TestWriterRequeue(t *testing.T) {
 	}
 	if notifier.calls != 1 {
 		t.Fatalf("重放后应触发 Notify, calls = %d", notifier.calls)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := w.Requeue(canceled, db, ids...); err == nil {
+		t.Fatal("ctx 取消时 Requeue 应返回错误")
+	}
+	if notifier.calls != 1 {
+		t.Fatalf("失败的重放不应触发 Notify, calls = %d", notifier.calls)
 	}
 }
 

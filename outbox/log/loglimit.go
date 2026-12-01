@@ -7,12 +7,15 @@ import (
 
 // Limiter 是时间窗限流器：同一类日志在 window 内最多放行一条。
 type Limiter struct {
-	mu     sync.Mutex
-	last   time.Time
+	// mu 保护 last。
+	mu sync.Mutex
+	// last 是最近一次放行时间。
+	last time.Time
+	// window 是限流窗口。
 	window time.Duration
 }
 
-// NewLimiter 创建限流器。window 不大于 0 时每次都放行。
+// NewLimiter 创建限流器。window 不大于 0 时不限流（时钟回拨除外）。
 func NewLimiter(window time.Duration) *Limiter {
 	return &Limiter{window: window}
 }

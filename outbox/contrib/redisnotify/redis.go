@@ -97,7 +97,7 @@ func New(client redis.UniversalClient, opts ...Option) (*Notifier, error) {
 	return n, nil
 }
 
-// Notify 绝不阻塞调用方。队列满表示 Redis 或网络有问题，直接丢弃并计数。
+// Notify 不阻塞调用方：队列满时直接丢弃并计数。
 func (n *Notifier) Notify(_ context.Context, table string) error {
 	select {
 	case <-n.ctx.Done():

@@ -617,3 +617,70 @@ func TestShiftTimeSQL(t *testing.T) {
 		t.Fatalf("shiftTimeSQL = %q, want %q", shiftTimeSQL, want)
 	}
 }
+
+// TestDurationMicros 验证极短间隔至少转成 1 微秒，避免变成立即重试。
+func TestDurationMicros(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want int64
+	}{
+		{0, 1},
+		{-time.Second, 1},
+		{time.Nanosecond, 1},
+		{1500 * time.Microsecond, 1500},
+		{time.Second, 1_000_000},
+	}
+	for _, c := range cases {
+		if got := durationMicros(c.in); got != c.want {
+			t.Errorf("durationMicros(%s) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}
+
+// TestStoreCanceledContext 是集成测试：ctx 取消时各 SQL 原语返回错误，不静默成功。
+func TestStoreCanceledContext(t *testing.T) {
+	db, table := setupTable(t)
+	ids := insertMessages(t, db, table, Model{Route: "r", Payload: []byte("a")})
+	s, err := NewStore(&Config{Table: table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := s.Insert(ctx, db, []Model{{Route: "r", Payload: []byte("b")}}); err == nil {
+		t.Error("Insert 应返回 ctx 错误")
+	}
+	if _, err := s.Claim(ctx, db, &ClaimQuery{Route: "r", Limit: 1, Lease: time.Minute}); err == nil {
+		t.Error("Claim 应返回 ctx 错误")
+	}
+	if _, err := s.Delete(ctx, db, ids); err == nil {
+		t.Error("Delete 应返回 ctx 错误")
+	}
+	if err := s.RetryLater(ctx, db, 0, ids[0], time.Minute, errors.New("x")); err == nil {
+		t.Error("RetryLater 应返回 ctx 错误")
+	}
+	if _, err := s.DeadLetter(ctx, db, 0, ids[0], errors.New("x")); err == nil {
+		t.Error("DeadLetter 应返回 ctx 错误")
+	}
+	if _, err := s.Requeue(ctx, db, ids); err == nil {
+		t.Error("Requeue 应返回 ctx 错误")
+	}
+}
+
+// TestClaimInvalidHeaders 是集成测试：headers 结构被外部改坏时 Claim 直接报错，不静默跳过。
+func TestClaimInvalidHeaders(t *testing.T) {
+	db, table := setupTable(t)
+	// 合法 JSON、但不是 []message.Header 的结构，GORM serializer 反序列化会失败。
+	if err := db.Exec("INSERT INTO "+table+" (route, payload, headers, scheduled_at) VALUES (?, ?, ?, NOW(3))",
+		"r", []byte("x"), `{"bad":true}`).Error; err != nil {
+		t.Fatalf("插入坏 headers: %v", err)
+	}
+	s, err := NewStore(&Config{Table: table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(context.Background(), db, &ClaimQuery{Route: "r", Limit: 1, Lease: time.Minute}); err == nil {
+		t.Fatal("坏 headers 应让 Claim 返回错误")
+	}
+}

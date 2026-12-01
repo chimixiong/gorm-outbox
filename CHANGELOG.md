@@ -21,17 +21,18 @@ only; the core packages pull in no middleware client.
   default stamps the first delivery time.
 - `Notify(ctx)` announces new messages after the transaction commits, optionally with `WithNotifier`.
   Failures are only logged, with rate limiting; they never affect the write or correctness.
-- `Migrate(db)` creates the table and fills in missing structure; it is repeatable and takes no
-  migration lock, so a release job or a single instance must run it. InnoDB and indexes are the
-  caller's responsibility.
+- `Migrate(db)` creates the table and its `idx_outbox_claim` index, or fills in missing columns and
+  indexes on an existing table; it is repeatable and takes no migration lock, so a release job or a
+  single instance must run it. It does not alter existing index definitions. InnoDB and manual column
+  changes are the caller's responsibility.
 - `Requeue(ctx, db, ids...)` puts idle dead letters back into pending; a dead letter that still holds a
   lease is refused.
 
 ### Delivery side (outbox/drain)
 
 - `NewDrainer(cfg, db, publisher)` returns a `Drainer`. It binds its own SQL layer from `Config.Table`.
-  `Run` blocks, `Close` is idempotent and safe to call concurrently with `Run`, and `RunOnce` /
-  `RunOnceRoute` serve tests and manual draining.
+  `Run` blocks, `Close` is idempotent and stops `Run` (call it after `Run` starts; before that it is a
+  no-op), and `RunOnce` / `RunOnceRoute` serve tests and manual draining.
 - Claim: `FOR UPDATE SKIP LOCKED` plus a lease. `attempts` is incremented on claim and doubles as the
   fencing token for writeback. Deadlines are computed on the database clock, never the app clock.
   `headers` is assumed to be written by this library; manual shape changes are the user's responsibility.

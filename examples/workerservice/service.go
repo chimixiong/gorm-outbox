@@ -8,7 +8,7 @@ import (
 	"github.com/chimixiong/gorm-outbox/outbox/drain"
 )
 
-// Run 阻塞运行 Drainer，直到 ctx 取消或它异常返回。
+// Run 阻塞运行 Drainer，直到 ctx 取消或 Drainer 返回。
 // 停机时用独立 ctx 等待在途轮次结束；未写回结果的行会在租约过期后被重投。
 func Run(ctx context.Context, d *drain.Drainer, shutdownTimeout time.Duration) error {
 	errCh := make(chan error, 1)

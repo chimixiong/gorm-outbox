@@ -19,8 +19,8 @@ export OUTBOX_TEST_REDIS_ADDR=127.0.0.1:7001
 export OUTBOX_TEST_REDIS_PASSWORD=outbox_redis
 go test -race ./...
 
-# 4. Benchmarks
-go test ./outbox/... -run '^$' -bench . -benchmem
+# 4. Benchmarks (needs OUTBOX_TEST_DSN; both benchmarks live in different packages)
+go test ./outbox/... ./internal/store/... -run '^$' -bench . -benchmem
 ```
 
 Integration tests skip themselves when `OUTBOX_TEST_DSN` is unset; the Redis tests do the same with
@@ -47,6 +47,7 @@ outbox/                 core packages (GORM plus the standard library only)
   log/                  Logger / SetLogger
   contrib/redisnotify/  Redis pub/sub wakeups (go-redis)
   contrib/otelprop/     traceparent propagation (otel)
+  skills/               skills for AI coding assistants (kept in sync with public API changes)
 config/                 reference YAML for the writer and drainer defaults (not loaded by the library)
 examples/               kafka / http / handler / lifecycle
 internal/store/         Model / Migrate / Store (the only SQL layer, not exported)
@@ -156,7 +157,7 @@ not scan the whole table.
 ## CI
 
 `.github/workflows/ci.yml` runs on Go 1.22 and 1.24. Each job runs, in order: a dependency check that
-keeps `go-redis`, `otel` and `prometheus` out of the core packages, `go vet ./...`, and
+keeps `go-redis` and `otel` out of the core packages, `go vet ./...`, and
 `go test -race ./...` against a MySQL 8.4 service container.
 
 Versioning follows SemVer, and `CHANGELOG.md` is updated by hand for every release.

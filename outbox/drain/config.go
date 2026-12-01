@@ -17,43 +17,44 @@ type Config struct {
 	// Route 是本实例负责的 route，必填；一个实例只认一个 route。
 	Route string
 
-	// Workers 是并发轮次数。默认 2，必须大于等于 1。
+	// Workers 是并发轮次数。0 表示默认 2；其他值必须大于等于 1。
 	Workers int
 
-	// BatchSize 是单轮领取上限。默认 200，范围 1 到 1000。
+	// BatchSize 是单轮领取上限。0 表示默认 200；其他值必须在 [1,1000]。
 	BatchSize int
 
-	// IdleInterval 是无积压时的轮询间隔。默认 1s，必须大于 0。
+	// IdleInterval 是无积压时的轮询间隔。0 表示默认 1s；其他值必须大于 0。
 	IdleInterval time.Duration
 
-	// ErrorInterval 是领取失败后的退避间隔。默认 1s，必须大于 0。
+	// ErrorInterval 是领取失败后的退避间隔。0 表示默认 1s；其他值必须大于 0。
 	ErrorInterval time.Duration
 
-	// MinRetryInterval 是领到满批但有失败时的最小间隔，避免毫秒级连打。默认 25ms，必须大于 0。
+	// MinRetryInterval 是领到满批但有失败时的最小间隔，避免毫秒级连打。
+	// 0 表示默认 25ms；其他值必须大于 0。
 	MinRetryInterval time.Duration
 
-	// Lease 是领取后的独占时长。默认 60s，必须大于 PublishTimeout。
+	// Lease 是领取后的独占时长。0 表示默认 60s；必须大于 PublishTimeout。
 	Lease time.Duration
 
-	// PublishTimeout 是单批投递上界，通过 ctx 传给 Publisher。默认 30s，必须大于 0。
+	// PublishTimeout 是单批投递上界，通过 ctx 传给 Publisher。0 表示默认 30s；其他值必须大于 0。
 	// 它是整批预算，不是单条消息预算。
 	PublishTimeout time.Duration
 
-	// WritebackTimeout 是单批写回上界。默认 10s，必须大于 0。
+	// WritebackTimeout 是单批写回上界。0 表示默认 10s；其他值必须大于 0。
 	// 写回使用脱离 Run 取消的 ctx，停机时也会尝试把在途结果落库。
 	WritebackTimeout time.Duration
 
-	// MaxAttempts 是可重试失败的最大次数，达到后进死信。默认 30，必须大于等于 1。
+	// MaxAttempts 是可重试失败的最大次数，达到后进死信。0 表示默认 30；其他值必须大于等于 1。
 	MaxAttempts int32
 
-	// BackoffBase 是指数退避的起点。默认 1s，必须大于 0。
+	// BackoffBase 是指数退避的起点。0 表示默认 1s；其他值必须大于 0。
 	BackoffBase time.Duration
 
-	// BackoffMax 是指数退避的封顶。默认 30s，必须大于等于 BackoffBase。
+	// BackoffMax 是指数退避的封顶。0 表示默认 30s；其他值必须大于等于 BackoffBase。
 	// equal jitter 后实际等待落在 [d/2, d)。
 	BackoffMax time.Duration
 
-	// StoreLogInterval 是数据库错误日志的限流窗口。默认 10s，必须大于 0。
+	// StoreLogInterval 是数据库错误日志的限流窗口。0 表示默认 10s；其他值必须大于 0。
 	StoreLogInterval time.Duration
 }
 
@@ -149,14 +150,16 @@ func (c *Config) Validate() error {
 
 // planOpts 是 planSettle 需要的全部输入。
 type planOpts struct {
+	// MaxAttempts 是进入死信前允许的最大 attempts。
 	MaxAttempts int32
-	Base, Max   time.Duration
+	// Base、Max 是退避起点与封顶。
+	Base, Max time.Duration
 
 	// Jitter 抖动函数，nil 表示使用默认的 equal jitter：d/2 到 d，含 d/2，不含 d。
 	Jitter func(time.Duration) time.Duration
 }
 
-// planOpts 把配置收敛成 planSettle 需要的最小参数集。
+// planOpts 从 Config 生成 planSettle 所需的最小参数集。
 func (c *Config) planOpts() *planOpts {
 	return &planOpts{MaxAttempts: c.MaxAttempts, Base: c.BackoffBase, Max: c.BackoffMax}
 }

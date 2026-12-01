@@ -17,7 +17,7 @@
 ## 二、SQL 与数据
 
 5. **只支持 MySQL**。不要引入方言接口、`Dialector` 抽象或第二套 SQL；换数据库是改代码。
-   所有公开入口保持 `ensureMySQL` 的 fail-fast 行为。
+   不做 dialector 预检：非 MySQL 连接在真正执行 MySQL 专用语句时失败。
 6. **SQL 只能出现在 `internal/store`**。`write`、`drain`、`examples`、`contrib` 不得直接
    拼 SQL 操作 outbox 表；不得导出 `Store`，也不得让调用方构造 `Store`。
 7. **时间只信数据库时钟**：首投 `scheduled_at` 由 `CURRENT_TIMESTAMP(3)` 生成，退避用
@@ -25,7 +25,7 @@
 8. **写回必须带 `attempts` 栅栏**：`RetryLater`、`DeadLetter` 的 UPDATE 必须保留
    `attempts = ?` 条件；成功删除保持幂等、不加栅栏。删除栅栏会引入丢消息或幽灵写回。
 9. **`Model` 与 `ModelColumn` 同步修改**。`init` 的字段一致性 panic 是故意的绊线，不要移除；
-   加列时同步 `Migrate`、`Ensure`、测试与文档。
+   加列时同步 `Migrate`、测试与文档。
 10. **表名在每个公开入口校验**：`^[a-z][a-z0-9_]{0,63}$` 且以 `_outbox` 结尾。禁止把未校验的
     标识符拼进 SQL；新增入口必须复用同一校验。
 11. **死信与重放按现有条件**：只有 `dead_at IS NOT NULL AND locked_until IS NULL` 才可 `Requeue`；
@@ -35,7 +35,7 @@
 
 ## 三、写侧与投递侧
 
-13. **`Writer.Insert` 必须要求真实事务句柄**。不得放宽 `ensureTx`，不得为方便自动 `Begin`。
+13. **`Writer.Insert` 必须由调用方传入真实事务句柄**。库不做运行时检查，不得为方便自动 `Begin`。
     业务写入与 outbox 写入必须同事务提交/回滚。
 14. **`Notify` 只在事务提交成功后调用，且保持非阻塞、失败不影响正确性**。不要在事务回调里调用，
     不要把它改成"通知失败就返回错误"或依赖它保证投递。
@@ -50,7 +50,7 @@
 
 ## 四、包边界与依赖
 
-19. **核心包只依赖 GORM 和标准库**。`outbox/message|write|drain|publish|notify|hook|log` 不得
+19. **核心包只依赖 GORM 和标准库**。`outbox/message|write|drain|publish|notify|log` 不得
     引入 `go-redis`、`otel`、`prometheus`、Kafka 客户端等；这些只能出现在 `contrib` 或 `examples`。
     CI 的依赖检查必须保持通过，新增核心包时同步更新它的包列表。
 20. **依赖方向保持单向**，不得为了复用让 `message`/`log`/`notify` 反向依赖 `write`/`drain`/`store`。

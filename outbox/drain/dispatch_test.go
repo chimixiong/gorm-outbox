@@ -178,3 +178,94 @@ func TestSafePublishPanicAndLength(t *testing.T) {
 		t.Fatalf("normal: %v", errs)
 	}
 }
+
+// TestJitterSmallDurations 验证抖动在极小 duration 下仍不越界，避免除零或负值。
+func TestJitterSmallDurations(t *testing.T) {
+	for _, d := range []time.Duration{0, time.Nanosecond} {
+		if got := jitter(d); got != d {
+			t.Errorf("jitter(%s) = %s, want unchanged", d, got)
+		}
+	}
+	for i := 0; i < 100; i++ {
+		if got := jitter(2 * time.Nanosecond); got < time.Nanosecond || got >= 2*time.Nanosecond {
+			t.Fatalf("jitter(2ns) 越界: %s", got)
+		}
+	}
+}
+
+// TestPublishFailureLogLimit 验证单轮失败日志只展示前 5 条，并额外记一条汇总。
+func TestPublishFailureLogLimit(t *testing.T) {
+	const total = 7
+	msgs := make([]*message.Message, total)
+	for i := range msgs {
+		msgs[i] = &message.Message{ID: int64(i + 1), Route: "r", Attempts: 1}
+	}
+	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
+		publish.PublishFunc(func(context.Context, []*message.Message) []error {
+			errs := make([]error, len(msgs))
+			for i := range errs {
+				errs[i] = errors.New("downstream failed")
+			}
+			return errs
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := &recordingLogger{}
+	d.logger = logger
+
+	d.publish(context.Background(), msgs)
+
+	var perMessage, summary int
+	for _, call := range logger.calls {
+		switch call {
+		case "warn:outbox: 消息投递失败":
+			perMessage++
+		case "warn:outbox: 本轮投递失败较多，仅展示前 5 条":
+			summary++
+		}
+	}
+	if perMessage != 5 || summary != 1 {
+		t.Fatalf("失败日志条数 = %d 条明细 + %d 条汇总，日志: %v", perMessage, summary, logger.calls)
+	}
+}
+
+// TestApplyPlanDeadLetterNoRowsNoAlert 验证死信 UPDATE 未命中时只跳过，不记录死信告警。
+func TestApplyPlanDeadLetterNoRowsNoAlert(t *testing.T) {
+	cases := []struct {
+		name    string
+		noRows  bool
+		wantLog bool
+	}{
+		{name: "no rows", noRows: true, wantLog: false},
+		{name: "updated", noRows: false, wantLog: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{deadNoRows: tc.noRows}
+			d, err := newDrainer(drainerCfg("orders_outbox"), nil, store,
+				publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := &recordingLogger{}
+			d.logger = logger
+			d.applyPlan(context.Background(), &settlePlan{
+				dead: []settleAction{{msg: &message.Message{ID: 1, Attempts: 1}, err: errors.New("bad")}},
+			}, 0)
+
+			if len(store.dead) != 1 {
+				t.Fatalf("DeadLetter 调用次数 = %d", len(store.dead))
+			}
+			var logged bool
+			for _, call := range logger.calls {
+				if call == "error:outbox: 消息进入死信" {
+					logged = true
+				}
+			}
+			if logged != tc.wantLog {
+				t.Fatalf("死信日志 = %v, want %v, logs: %v", logged, tc.wantLog, logger.calls)
+			}
+		})
+	}
+}

@@ -93,7 +93,8 @@ func backoff(base, max time.Duration, attempts int32, jitterFn func(time.Duratio
 	return jitter(d)
 }
 
-// jitter 把 d 抖动到 d/2 到 d 之间（含 d/2，不含 d），即 equal jitter。使用 math/rand/v2，无需种子且并发安全。
+// jitter 把 d 抖动到 [d/2, d)（d 小于 2 时原样返回），即 equal jitter。
+// 使用 math/rand/v2，无需种子且并发安全。
 func jitter(d time.Duration) time.Duration {
 	half := d / 2
 	if half <= 0 {
@@ -127,7 +128,7 @@ func safePublish(ctx context.Context, p publish.Publisher, msgs []*message.Messa
 	return errs
 }
 
-// publish 调一次 Publisher，并对结果做三项防御：长度校验、panic 兜底、每轮最多 5 条失败日志。
+// publish 调一次 Publisher，并做长度校验、panic 兜底和失败日志限流。
 func (d *Drainer) publish(ctx context.Context, msgs []*message.Message) []error {
 	pctx, cancel := context.WithTimeout(ctx, d.cfg.PublishTimeout)
 	defer cancel()

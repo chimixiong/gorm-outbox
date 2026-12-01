@@ -19,7 +19,7 @@ go get github.com/chimixiong/gorm-outbox
 ```
 
 - Go 1.22+、GORM 1.31.2+、MySQL 8.0+
-- 库不建库、不建连接池、不提供迁移锁：表由 `Writer.Migrate` 建（发布任务或单实例执行），InnoDB、索引与列结构由调用方保证
+- 库不建库、不建连接池、不提供迁移锁：表由 `Writer.Migrate` 建（发布任务或单实例执行），建表时同时创建 `idx_outbox_claim` 索引；对已有表会补齐缺失的列与索引，但不修改已有索引定义。InnoDB 与手工列变更仍由调用方负责
 
 ## 语义契约（先读）
 
@@ -93,7 +93,9 @@ func main() {
 	ctx := context.Background()
 
 	// 1. 写入器：按 Table 自己绑定 SQL 层，建表也由它提供接口
-	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
+	// 进程内订阅实例必须与下面的 Drainer 共用，否则写侧通知永远不会被收到。
+	mem := notify.NewMemoryNotifySubscriber()
+	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"}, write.WithNotifier(mem))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -124,7 +126,7 @@ func main() {
 			}
 			return errs
 		}),
-		drain.WithSubscriber(notify.NewMemoryNotifySubscriber()), // 可选
+		drain.WithSubscriber(mem), // 可选：与 Writer 的通知器共用同一实例
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -155,7 +157,7 @@ _ = d.Close(closeCtx)
 - [`examples/httppublisher`](examples/httppublisher)：HTTP 端点适配器（4xx 永久失败分类）
 - [`examples/handlerpublisher`](examples/handlerpublisher)：进程内 handler 分发
 - [`examples/kafkapublisher`](examples/kafkapublisher)：franz-go 适配器（逐条归因、透传 ID）
-- [`examples/workerservice`](examples/workerservice)：与进程生命周期的 20 行对接
+- [`examples/workerservice`](examples/workerservice)：与进程生命周期的约 25 行对接
 
 ## 数据模型
 
@@ -174,7 +176,7 @@ _ = d.Close(closeCtx)
 | `created_at` / `updated_at` | GORM 维护的行时间戳 |
 
 索引为 `idx_outbox_claim(route, dead_at, scheduled_at)`，时间列 `datetime(3)`。
-新表由 `Migrate` 直接创建索引；它不检查或修改已有表的索引。旧索引 `(route, scheduled_at)` 需要手工重建，旧 `idx_outbox_dead` 需要手工删除。
+新表由 `Migrate` 直接创建索引；已有表缺少该索引时会补建，但不修改已有索引定义。旧索引 `(route, scheduled_at)` 需要手工重建，旧 `idx_outbox_dead` 需要手工删除。
 
 表名规则：必须以 `_outbox` 结尾，`^[a-z][a-z0-9_]*$`，最长 64 字符。`NewWriter` 与 `NewDrainer` 在构造时校验；`Migrate` 与 `Requeue` 使用已绑定的表，不再接收表名。
 
@@ -188,7 +190,8 @@ _ = d.Close(closeCtx)
 | 运维 | `Writer.Requeue` 重放死信 |
 | 适配 | `publish.Publisher`、`PublishFunc`、`PublishEach`、`Permanent`/`IsPermanent` |
 | 唤醒 | `notify.NewMemoryNotifySubscriber`；Redis 用 `contrib/redisnotify.New` |
-| 日志 | `log.Logger`；`contrib/otelprop` |
+| 日志 | `log.Logger`、`log.SetLogger` |
+| 链路追踪 | `contrib/otelprop` |
 
 ## 配置默认值
 
@@ -233,7 +236,7 @@ _ = d.Close(closeCtx)
 
 ### 告警看什么
 
-告警只看 `due_age_seconds`（最早未锁定到期行的等待时长，即下面的查询），`pending_due` 作辅助。**不要用总行数或最早创建时间告警**：它们包含退避中的未来行，会让告警长期虚高。Drainer 的巡检日志用的是同一口径。
+告警只看 `due_age_seconds`（最早未锁定到期行的等待时长，即下面的查询），`pending_due` 作辅助。**不要用总行数或最早创建时间告警**：它们包含退避中的未来行，会让告警长期虚高。
 
 ### 跨表巡检
 
@@ -295,7 +298,7 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 
 **表会涨多大？** 只与当前积压相关，成功即删。死信会一直留着，需要人工 `Requeue` 或归档。
 
-**能换 PostgreSQL 吗？** 不能。SQL 直接写 MySQL 语法（`FOR UPDATE SKIP LOCKED`、`DATE_ADD`、`NOW(3)`），非 MySQL 连接在入口就会报错。
+**能换 PostgreSQL 吗？** 不能。SQL 直接写 MySQL 语法（`FOR UPDATE SKIP LOCKED`、`DATE_ADD`、`NOW(3)`），非 MySQL 连接在真正执行这些语句时才会报错。
 
 **能延迟投递或拿到插入后的 ID 吗？** 不能。写侧不接受 `ScheduledAt`，`Insert` 也不返回生成的 ID；`scheduled_at` 只服务重试退避。延迟任务请放在 outbox 之外，或在业务表里按关联键查询。
 
@@ -303,7 +306,7 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 
 - 只绑定 MySQL：不做方言抽象，非 MySQL 连接在真正执行 MySQL 语句时报错
 - `Migrate` 不提供迁移锁：`AutoMigrate` 不是并发安全的，调用方必须保证单点执行
-- 一个 Drainer 一条 route：多 route 起多个实例
+- 一个 Drainer 只认一条 route：每个 route 值起一个 Drainer；同一 `(表, route)` 可以起多个实例，靠 `FOR UPDATE SKIP LOCKED` 与租约协作。
 - 成功即删：没有投递历史
 - `PublishTimeout` 是尽力而为：防重复靠租约加 `attempts` 栅栏
 - `WritebackTimeout` 是停机写回预算；它不计入 `Lease`，高延迟部署应让 `Lease > PublishTimeout + WritebackTimeout`

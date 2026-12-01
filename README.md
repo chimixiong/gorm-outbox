@@ -27,8 +27,9 @@ go get github.com/chimixiong/gorm-outbox
 
 - Go 1.22+, GORM 1.31.2+, MySQL 8.0+
 - The library does not create databases or pools and takes no migration lock: `Writer.Migrate` creates
-  the table (run it from a release job or a single instance). InnoDB, indexes and column shapes are the
-  caller responsibility
+  the table and its `idx_outbox_claim` index (run it from a release job or a single instance); on
+  existing tables it adds missing columns and missing indexes, but does not alter existing index
+  definitions. InnoDB and manual column changes remain the caller responsibility
 
 ## Semantics first
 
@@ -105,7 +106,9 @@ func main() {
 	ctx := context.Background()
 
 	// 1. Writer: it binds its own SQL layer from Table, and also owns table creation.
-	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
+	// The in-process subscriber is shared with the Drainer below; a separate instance would never be woken.
+	mem := notify.NewMemoryNotifySubscriber()
+	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"}, write.WithNotifier(mem))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -136,7 +139,7 @@ func main() {
 			}
 			return errs
 		}),
-		drain.WithSubscriber(notify.NewMemoryNotifySubscriber()), // optional
+		drain.WithSubscriber(mem), // optional: same instance as the Writer's notifier
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -169,7 +172,7 @@ Runnable examples:
 - [`examples/httppublisher`](examples/httppublisher): HTTP endpoint adapter (4xx classified as permanent)
 - [`examples/handlerpublisher`](examples/handlerpublisher): in-process handler dispatch
 - [`examples/kafkapublisher`](examples/kafkapublisher): franz-go adapter (per-message attribution, ID propagation)
-- [`examples/workerservice`](examples/workerservice): attaching a Drainer to a process lifecycle in 20 lines
+- [`examples/workerservice`](examples/workerservice): attaching a Drainer to a process lifecycle in about 25 lines
 
 ## Data model
 
@@ -188,7 +191,8 @@ One `<name>_outbox` table per business flow, always with the same columns and in
 | `created_at` / `updated_at` | Row timestamps maintained by GORM |
 
 The index is `idx_outbox_claim(route, dead_at, scheduled_at)`; time columns use `datetime(3)`.
-`Migrate` creates the index on fresh tables; it does not inspect or modify indexes on existing tables. Rebuild old indexes and drop the legacy `idx_outbox_dead` manually.
+`Migrate` creates the index on new tables and adds it when it is missing on an existing table; it does
+not alter an existing index definition. Rebuild old indexes and drop the legacy `idx_outbox_dead` manually.
 
 Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]*$` and stay within 64 characters.
 `NewWriter` and `NewDrainer` validate it at construction; `Migrate` and `Requeue` reuse the already-bound table.
@@ -203,7 +207,8 @@ Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]*$` and stay
 | Operate | `Writer.Requeue` to replay dead letters |
 | Adapt | `publish.Publisher`, `PublishFunc`, `PublishEach`, `Permanent`/`IsPermanent` |
 | Wakeups | `notify.NewMemoryNotifySubscriber`; Redis via `contrib/redisnotify.New` |
-| Logging | `log.Logger`; `contrib/otelprop` |
+| Logging | `log.Logger`, `log.SetLogger` |
+| Tracing | `contrib/otelprop` |
 
 ## Configuration defaults
 
@@ -330,7 +335,7 @@ idempotent on `Message.ID`.
 success. Dead letters stay until you `Requeue` or archive them.
 
 **Can I use PostgreSQL?** No. The SQL is MySQL-specific (`FOR UPDATE SKIP LOCKED`, `DATE_ADD`, `NOW(3)`),
-and a non-MySQL connection fails fast at the entry points.
+so a non-MySQL connection fails when a MySQL-specific statement runs.
 
 **Can I schedule a message for later, or get the inserted ID?** No. The write side neither accepts
 `ScheduledAt` nor returns the generated ID; `scheduled_at` is reserved for retry backoff. Delay work
@@ -342,7 +347,8 @@ data when you need the ID.
 - MySQL only: no dialect abstraction. Non-MySQL connections fail when a MySQL-specific statement runs.
 - `Migrate` takes no migration lock: `AutoMigrate` is not safe under concurrency, so the caller must
   run it from a single place.
-- One Drainer per route: run one instance per route.
+- One Drainer per route: start one Drainer per route value; several instances may share the same
+  `(table, route)` because claims are guarded by `FOR UPDATE SKIP LOCKED` and leases.
 - Rows are deleted on success, so there is no delivery history.
 - `PublishTimeout` is best effort; duplicate protection comes from the lease plus the `attempts` fence.
 - `WritebackTimeout` bounds writeback after cancellation; it is not part of `Lease`, so keep `Lease` above
