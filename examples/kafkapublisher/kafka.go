@@ -1,0 +1,73 @@
+// Package kafkapublisher 是 publish.Publisher 的 franz-go 适配器示例。
+//
+// 它演示三条容易写错的契约：逐条归因、透传 Message.ID、永久失败分类。
+package kafkapublisher
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+
+	"github.com/chimixiong/gorm-outbox/outbox/message"
+	"github.com/chimixiong/gorm-outbox/outbox/publish"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// Publisher 把 msg.Route 当 topic、msg.Payload 当 value，并透传 outbox-id 与消息头。
+type Publisher struct {
+	client *kgo.Client
+}
+
+// New 用已有的 kgo.Client 构造 Publisher。
+func New(client *kgo.Client) *Publisher {
+	return &Publisher{client: client}
+}
+
+// Publish 逐条 ProduceAsync，等待全部回执后按原下标返回错误。
+func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []error {
+	errs := make([]error, len(msgs))
+	var wg sync.WaitGroup
+
+	for i := range msgs {
+		msg := msgs[i]
+		headers := make([]kgo.RecordHeader, 0, len(msg.Headers)+1)
+		for _, h := range msg.Headers {
+			headers = append(headers, kgo.RecordHeader{Key: h.Key, Value: []byte(h.Value)})
+		}
+		headers = append(headers, kgo.RecordHeader{
+			Key:   "outbox-id",
+			Value: []byte(strconv.FormatInt(msg.ID, 10)),
+		})
+
+		rec := &kgo.Record{
+			Topic:   msg.Route,
+			Value:   msg.Payload,
+			Headers: headers,
+		}
+
+		idx := i
+		wg.Add(1)
+		p.client.Produce(ctx, rec, func(_ *kgo.Record, err error) {
+			defer wg.Done()
+			errs[idx] = classify(err)
+		})
+	}
+	wg.Wait()
+	return errs
+}
+
+// classify 把 franz-go 的错误分成可重试与永久失败：可重试的直接原样返回，其余包成 Permanent。
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if kerr.IsRetriable(err) {
+		return err
+	}
+	return publish.Permanent(err)
+}

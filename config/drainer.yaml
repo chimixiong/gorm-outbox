@@ -1,0 +1,46 @@
+# Drainer 默认配置：字段与 drain.Config 一一对应，值就是 Config.Validate 补齐后的默认值。
+# 本库不读配置文件，这里只作参考：照着填进 drain.Config 即可。
+# time.Duration 字段写成 time.ParseDuration 接受的形式（1s / 25ms / 5m）。
+
+# 本实例负责的 route，必填。一个实例只认一个 route，多 route 起多个实例。
+Route: order.created
+
+# 并发轮次数，必须大于等于 1。
+Workers: 2
+
+# 单轮领取上限，范围 1 到 1000。
+BatchSize: 200
+
+# 无积压时的轮询间隔，必须大于 0。
+IdleInterval: 1s
+
+# 领取失败后的退避间隔，必须大于 0。
+ErrorInterval: 1s
+
+# 领到满批但有失败时的最小间隔，避免毫秒级连打，必须大于 0。
+MinRetryInterval: 25ms
+
+# 领取后的独占时长，必须大于 PublishTimeout；建议再留出 WritebackTimeout 的余量。
+Lease: 60s
+
+# 单批投递上界，通过 ctx 传给 Publisher，必须大于 0；这是整批预算。
+PublishTimeout: 30s
+
+# 单批写回上界，必须大于 0；写回使用脱离 Run 取消的独立 ctx。
+WritebackTimeout: 10s
+
+# 可重试失败的最大次数，达到后进死信，必须大于等于 1。
+MaxAttempts: 30
+
+# 指数退避的起点，必须大于 0。
+BackoffBase: 1s
+
+# 指数退避的封顶，必须大于等于 BackoffBase；equal jitter 后实际等待落在 [d/2, d)。
+BackoffMax: 30s
+
+# 数据库错误日志的限流窗口，必须大于 0。
+StoreLogInterval: 10s
+
+# Table 由 drain.Config 自己声明，构造时调用 internal/store 校验。
+# 表名必须以 _outbox 结尾、小写字母开头，最长 64 字符。
+Table: orders_outbox

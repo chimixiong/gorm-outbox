@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go-version: ["1.22", "1.24"]
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: outbox_test
+          MYSQL_USER: outbox
+          MYSQL_PASSWORD: outbox
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+      - name: 核心包不引入 contrib 依赖
+        run: |
+          core="./outbox/message ./internal/store ./outbox/drain ./outbox/write ./outbox/publish ./outbox/notify ./outbox/log"
+          deps=$(go list -deps $core)
+          for bad in go-redis otel; do
+            if echo "$deps" | grep -q "$bad"; then
+              echo "核心子包不应依赖 $bad"; exit 1
+            fi
+          done
+      - name: vet
+        run: go vet ./...
+      - name: test (unit + integration + race)
+        env:
+          OUTBOX_TEST_DSN: outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local
+        run: go test -race ./...

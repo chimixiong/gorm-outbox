@@ -1,0 +1,186 @@
+# 本项目的测试/开发依赖：MySQL 8.4 + 6 节点 Redis Cluster（3 主 3 从）。
+# 只服务于 gorm-outbox 的集成测试与 contrib/redisnotify 验证，端口仅绑定 127.0.0.1。
+# 用法：cp deploy/.env.example deploy/.env && docker compose -f deploy/docker-compose.yml up -d
+
+name: gorm_outbox
+
+x-redis-node: &redis-node
+  image: redis:8.10.1
+  restart: unless-stopped
+  environment:
+    - REDIS_PASSWORD=${REDIS_PASSWORD:?在 .env 中设置 REDIS_PASSWORD}
+    - TZ=Asia/Shanghai
+  entrypoint: ["/bin/sh", "-c", "exec redis-server /redis.conf --requirepass \"$$REDIS_PASSWORD\" --masterauth \"$$REDIS_PASSWORD\" --maxmemory 256mb --maxmemory-policy allkeys-lru"]
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: outbox-mysql
+    restart: unless-stopped
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:?在 .env 中设置 MYSQL_DATABASE}
+      - MYSQL_USER=${MYSQL_USER:?在 .env 中设置 MYSQL_USER}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?在 .env 中设置 MYSQL_PASSWORD}
+      - TZ=Asia/Shanghai
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    command:
+      - --lower_case_table_names=1
+      - --innodb-buffer-pool-size=512M
+      - --max-connections=300
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --explicit_defaults_for_timestamp=true
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysql -h 127.0.0.1 -uroot -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  redis-node1:
+    <<: *redis-node
+    container_name: outbox-redis-node1
+    ports: ["127.0.0.1:7001:7001"]
+    volumes:
+      - ./redis/conf/redis-node1.conf:/redis.conf:ro
+      - redis-node1-data:/data
+  redis-node2:
+    <<: *redis-node
+    container_name: outbox-redis-node2
+    ports: ["127.0.0.1:7002:7002"]
+    volumes:
+      - ./redis/conf/redis-node2.conf:/redis.conf:ro
+      - redis-node2-data:/data
+  redis-node3:
+    <<: *redis-node
+    container_name: outbox-redis-node3
+    ports: ["127.0.0.1:7003:7003"]
+    volumes:
+      - ./redis/conf/redis-node3.conf:/redis.conf:ro
+      - redis-node3-data:/data
+  redis-node4:
+    <<: *redis-node
+    container_name: outbox-redis-node4
+    ports: ["127.0.0.1:7004:7004"]
+    volumes:
+      - ./redis/conf/redis-node4.conf:/redis.conf:ro
+      - redis-node4-data:/data
+  redis-node5:
+    <<: *redis-node
+    container_name: outbox-redis-node5
+    ports: ["127.0.0.1:7005:7005"]
+    volumes:
+      - ./redis/conf/redis-node5.conf:/redis.conf:ro
+      - redis-node5-data:/data
+  redis-node6:
+    <<: *redis-node
+    container_name: outbox-redis-node6
+    ports: ["127.0.0.1:7006:7006"]
+    volumes:
+      - ./redis/conf/redis-node6.conf:/redis.conf:ro
+      - redis-node6-data:/data
+
+  redis-cluster-init:
+    image: redis:8.10.1
+    container_name: outbox-redis-cluster-init
+    restart: "no"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?在 .env 中设置 REDIS_PASSWORD}
+      - TZ=Asia/Shanghai
+    depends_on:
+      redis-node1: {condition: service_started}
+      redis-node2: {condition: service_started}
+      redis-node3: {condition: service_started}
+      redis-node4: {condition: service_started}
+      redis-node5: {condition: service_started}
+      redis-node6: {condition: service_started}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        export REDISCLI_AUTH="$$REDIS_PASSWORD"
+
+        # 六个节点都 ping 通再继续，避免 create 时部分节点尚未监听。
+        for node in redis-node1:7001 redis-node2:7002 redis-node3:7003 \
+                    redis-node4:7004 redis-node5:7005 redis-node6:7006; do
+          ok=0
+          for _ in $$(seq 1 30); do
+            if redis-cli -h "$${node%%:*}" -p "$${node##*:}" ping >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$$ok" -ne 1 ]; then
+            echo "[redis-cluster-init] $$node 未就绪"
+            exit 1
+          fi
+        done
+
+        # 已存在的集群在容器重启后需要一点时间重新达成 cluster_state:ok。
+        # known_nodes > 1 说明这是重启而不是首次初始化，应等待而不是 create。
+        ready=0
+        for _ in $$(seq 1 60); do
+          info=$$(redis-cli -h redis-node1 -p 7001 cluster info || true)
+          if echo "$$info" | grep -q "cluster_state:ok"; then
+            ready=1
+            break
+          fi
+          known=$$(echo "$$info" | awk -F: '/^cluster_known_nodes:/{print $$2}' | tr -d '\r')
+          if [ -z "$$known" ] || [ "$$known" -le 1 ]; then
+            break
+          fi
+          sleep 1
+        done
+
+        if [ "$$ready" -eq 1 ]; then
+          echo "[redis-cluster-init] 集群已就绪，跳过创建"
+        else
+          echo "[redis-cluster-init] 创建 3 主 3 从集群"
+          redis-cli --cluster create redis-node1:7001 redis-node2:7002 redis-node3:7003 \
+            redis-node4:7004 redis-node5:7005 redis-node6:7006 --cluster-replicas 1 --cluster-yes
+        fi
+
+        for _ in $$(seq 1 60); do
+          redis-cli -h redis-node1 -p 7001 cluster info | grep -q "cluster_state:ok" && break
+          sleep 1
+        done
+        redis-cli -h redis-node1 -p 7001 cluster info | grep -E "cluster_state|cluster_known_nodes|cluster_size"
+        timeout 60 redis-cli --cluster check redis-node1:7001
+
+volumes:
+  mysql-data:
+    name: outbox-mysql-data
+  redis-node1-data:
+    name: outbox-redis-node1-data
+  redis-node2-data:
+    name: outbox-redis-node2-data
+  redis-node3-data:
+    name: outbox-redis-node3-data
+  redis-node4-data:
+    name: outbox-redis-node4-data
+  redis-node5-data:
+    name: outbox-redis-node5-data
+  redis-node6-data:
+    name: outbox-redis-node6-data
+
+networks:
+  default:
+    name: outbox-network

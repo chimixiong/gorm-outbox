@@ -1,0 +1,204 @@
+---
+name: gorm-outbox-ops
+description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检查、积压告警（due_age_seconds）、死信排查与 Requeue 重放、重启与 attempts 膨胀、DSN 时区、日志解读、容量与配置调优。用户要查 outbox 积压、处理死信、写巡检 SQL、做上线迁移或事故定位投递延迟时使用本 skill；接入代码用 gorm-outbox skill。
+---
+
+# gorm-outbox 运维
+
+一张 `<name>_outbox` 表就是一个队列：成功即删、失败退避、永久失败标 `dead_at`。运维对象只有三样：
+**到期积压**、**死信**、**数据库/下游错误**。不要把它们混成一个"总行数"指标。
+
+接入与 API 细节见 `../gorm-outbox/SKILL.md`；本 skill 只讲表、SQL、告警、事故处理。
+
+## 表结构
+
+逻辑列（`Migrate` 是唯一权威来源，需要 DBA 审核时先在预发执行 `Migrate` 再 `SHOW CREATE TABLE`）：
+
+| 列 | 含义 |
+| --- | --- |
+| `id` | 自增主键，单表内递增；消费端可用于去重/重组 |
+| `route` | 目的地，Drainer 按它领取 |
+| `payload` / `headers` | 消息体 / JSON 消息头 |
+| `attempts` | 领取次数，崩溃也计数；驱动退避与死信 |
+| `scheduled_at` | 下次可投递时间；首投由列默认值 `CURRENT_TIMESTAMP(3)` 生成 |
+| `locked_until` | 领取租约到期时间，NULL 表示空闲 |
+| `last_error` | 最近一次失败，按字符截断到 512 |
+| `dead_at` | 死信标记；死信行的 `scheduled_at` 由数据库时钟推到 100 年后 |
+| `created_at` / `updated_at` | 时间戳 |
+
+索引：`idx_outbox_claim(route, dead_at, scheduled_at)`；时间列都是 `datetime(3)`。旧表需要手工重建 Claim 索引并删除旧 `idx_outbox_dead`；`Migrate` 不检查或修改已有索引。
+表名必须匹配 `^[a-z][a-z0-9_]{0,63}$` 并以 `_outbox` 结尾。
+
+## 上线与升级
+
+| 动作 | 谁执行 | 说明 |
+| --- | --- | --- |
+| `Writer.Migrate(db)` | 发布任务 / 迁移 job / 单实例 | 建表、补缺失列；可重复执行，但**没有迁移锁**，不能每个实例都跑 |
+
+- 多实例同时 `Migrate` 可能撞 `Duplicate key name` 等 DDL 错误，必须单点。
+- DSN 必须 `parseTime=True`；`loc` 与 MySQL 会话时区一致。首投时间用数据库时钟，但读取
+  `scheduled_at` 用 `loc` 解析，不一致会让告警时长和日志时间整体偏移。
+- 迁移到新表/新 route 时，确认 Writer 与 Drainer 的 `Table`、消息与 Drainer 的 `Route` 完全一致；
+  启动日志会打印 `table` 和 `route`，这是最快的核对点。
+
+## 健康巡检
+
+按 route 看，比整表聚合更早发现单条 route 卡死：
+
+```sql
+SELECT route,
+       COUNT(*)                                        AS pending_due,
+       TIMESTAMPDIFF(SECOND,
+         MIN(CASE WHEN locked_until IS NULL OR locked_until <= NOW(3) THEN scheduled_at END),
+         NOW(3)) AS due_age_seconds,
+       MAX(attempts)                                   AS max_attempts,
+       COALESCE(SUM(locked_until > NOW(3)), 0)         AS locked
+  FROM orders_outbox
+ WHERE dead_at IS NULL
+   AND scheduled_at <= NOW(3)
+ GROUP BY route;
+```
+
+整表汇总：
+
+```sql
+SELECT COUNT(*)                                        AS pending_due,
+       TIMESTAMPDIFF(SECOND,
+         MIN(CASE WHEN locked_until IS NULL OR locked_until <= NOW(3) THEN scheduled_at END),
+         NOW(3)) AS due_age_seconds,
+       MAX(attempts)                                   AS max_attempts,
+       COALESCE(SUM(locked_until > NOW(3)), 0)         AS locked
+  FROM orders_outbox
+ WHERE dead_at IS NULL
+   AND scheduled_at <= NOW(3);
+```
+
+死信：
+
+```sql
+SELECT COUNT(*) AS dead FROM orders_outbox WHERE dead_at IS NOT NULL;
+```
+
+多张表：对每张表各跑一次，或把上面的查询用 `UNION ALL` 拼起来（每段换表名）。
+
+### 告警口径
+
+| 指标 | 是否告警 | 原因 |
+| --- | --- | --- |
+| `due_age_seconds`（最早未锁定到期行等了多久） | **主告警** | 直接反映投递延迟，唯一必需信号 |
+| `pending_due` | 次要 | 量大但很快清空不必告警；结合 due_age |
+| `dead > 0` | 告警 | 死信不会自动恢复，必须人工处理；Drainer 也会每个巡检周期打 Error 日志 |
+| 总行数 / 最早 `created_at` | **不要告警** | 包含未来才到期的退避行，指标长期偏高，会掩盖真实积压 |
+| `pending_due` 含 `locked` | 注意口径 | 已领取未写回的行也算到期；"还没人领"要减 `locked` |
+
+
+## 死信处理
+
+### 定位
+
+```sql
+SELECT id, route, attempts, last_error, created_at
+  FROM orders_outbox
+ WHERE dead_at IS NOT NULL
+ ORDER BY dead_at
+ LIMIT 100;
+```
+
+按 `last_error` 分类：
+
+- 下游不可用、鉴权过期、topic/目标不存在：修下游后重放。
+- payload 非法、字段缺失、约束冲突：**不要重放**。修业务数据，从写侧重新产生一条消息，
+  然后归档/清理这条死信。
+- 超时/网络类错误：通常是下游抖动，可直接重放。
+
+死信默认永久保留，且没有专用 `dead_at` 索引；需要按保留期归档并分批清理，例如：
+
+```sql
+DELETE FROM orders_outbox
+ WHERE dead_at IS NOT NULL
+   AND dead_at < NOW() - INTERVAL 30 DAY
+ LIMIT 1000;
+```
+
+### 重放
+
+应用内（需要该表的 UPDATE 权限）：
+
+```go
+n, err := w.Requeue(ctx, db, ids...)
+```
+
+等价 SQL：
+
+```sql
+UPDATE orders_outbox
+   SET dead_at = NULL,
+       attempts = 0,
+       scheduled_at = NOW(3),
+       locked_until = NULL,
+       last_error = NULL,
+       updated_at = NOW(3)
+ WHERE id = ?
+   AND dead_at IS NOT NULL
+   AND locked_until IS NULL;
+```
+
+- 条件 `dead_at IS NOT NULL AND locked_until IS NULL` 不能省：仍有租约说明有在途处理，重放会打架。
+- 重放会重置 `attempts`；根因没修就重放，只会再死一次。
+- 重放后消息重新进入原 route 的队列，需要对应 Drainer 在跑。
+- 死信行会一直保留；确认不再需要后按保留策略归档再删除，删除前先导出。
+
+## 事故排查
+
+先看三个数：`pending_due`、`locked`、`dead`，再看 `last_error` 和 Drainer 日志。
+
+| 现象 | 可能原因 | 下一步 |
+| --- | --- | --- |
+| `pending_due` 高、`locked ≈ pending_due` | Publisher 慢/卡住，租约未到期 | 看 `PublishTimeout`、下游延迟、`outbox: 消息投递失败` 日志 |
+| `pending_due` 高、`locked` 低 | Drainer 没跑、table 不一致、route 不匹配 | 核对启动日志的 `table`/`route`；`SELECT DISTINCT route` |
+| 某 route 有积压，其他正常 | 该 route 的 Drainer 或下游故障 | 按 route 查 `last_error`，单独处理 |
+| 所有 `scheduled_at` 都在未来 | 连续失败进入退避 | `SELECT last_error, COUNT(*) ... WHERE dead_at IS NULL GROUP BY last_error` |
+| 重启后出现死信 | 崩溃循环推高 `attempts` 到 `MaxAttempts` | 先稳定进程；必要时调高 `MaxAttempts`，再重放 |
+| 投递延迟底线 ~1s | 纯轮询，`IdleInterval=1s`，没接唤醒 | 接 `notify`/`redisnotify`，或调小 `IdleInterval` |
+| 单批内存过高 | `BatchSize × MaxPayload` 决定峰值 | 调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
+| `outbox: 数据库操作失败（本轮放弃，稍后重试）` | 连接池耗尽、锁等待、DDL、权限 | 查 MySQL 错误日志与连接池；该日志按 `StoreLogInterval` 限流，不代表只错了一次 |
+| 重复消费 | at-least-once 正常现象 | 消费端按 `Message.ID` 幂等；重点查删除失败/租约过期 |
+
+补充：
+
+- `attempts` 在每次 Claim 时自增，进程崩溃也算。滚动发布通常只消耗几次；崩溃循环会快速推高。
+- "投递成功但删除失败"会在租约过期后重投，这是设计行为，不是数据损坏。
+- 不要用 `Claim` 做巡检/看数据：它会打租约、烧 `attempts`，干扰真实投递。只读 SQL 即可。
+- 不要为了"回滚"手动清空 outbox：未投递消息会直接丢失。要停投递只需停掉 Drainer。
+
+## 日志速查
+
+| 日志 | 级别 | 含义 |
+| --- | --- | --- |
+| `outbox: 投递器启动` | Info | 含 `table`、`route`、`workers`、`batch`、`idle_interval`、`notify` |
+| `outbox: 消息投递失败` | Warn | 逐条失败，每轮最多展示 5 条；高频，需聚合 |
+| `outbox: 本轮投递失败较多，仅展示前 5 条` | Warn | 单轮失败超过 5 条 |
+| `outbox: 消息进入死信` | Error | 写库成功后才出现；必须处理 |
+| `outbox: 数据库操作失败（本轮放弃，稍后重试）` | Error | 按 `StoreLogInterval` 限流 |
+| `outbox: 唤醒通知失败（仅影响延迟，不影响正确性）` | Warn | 按 `NotifyLogInterval` 限流；轮询兜底 |
+
+日志限流意味着"只看到一条"不等于"只发生一次"；结合 SQL 指标判断。
+
+## 容量与调优
+
+- 成功即删，表大小只反映当前积压与死信；不需要按时间分区来清理历史。
+- 死信会永久保留并计入总行数，定期按保留策略归档；不要让它们无限增长。
+- `pending`（总未投递）包含未来退避行，不能当积压；巡检只用 `scheduled_at <= NOW(3)`。
+- 延迟底线由 `IdleInterval` 决定；唤醒只降低延迟，不保证。
+- 吞吐不足：先确认 Publisher/下游能力，再提高 `Workers`、`BatchSize`；盲目加 worker 只会放大下游压力。
+- 大量重复：检查 `PublishTimeout` 是否过短、`Lease` 是否有余量（应 `Lease > PublishTimeout + WritebackTimeout`），
+  以及 Publisher 是否把成功误报为失败。
+- 退避太激进：调大 `BackoffBase` / `BackoffMax`；检查永久错误是否漏包 `Permanent`。
+
+## 变更检查清单
+
+1. 新表/新 route：先 `Migrate`（单点），再部署对应 route 的 Drainer，最后才放量写入。
+2. 升级：`Migrate` 单点执行 → 滚动实例。
+3. 下线投递：停掉 Drainer；不要清表、不要删行。
+4. 调整 `Lease` / `PublishTimeout` / `MaxAttempts` / `BatchSize`：重启后生效，变更前确认下游超时与容量。
+5. Redis 唤醒故障：系统仍靠轮询工作，只影响延迟；恢复后无需补数据。

@@ -1,0 +1,8 @@
+.env
+*.test
+.vendor
+.DS_Store
+.vscode
+
+# 本地可运行 demo，不进仓
+/main.go
