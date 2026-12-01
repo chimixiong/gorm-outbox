@@ -4,6 +4,27 @@ English | [简体中文](CHANGELOG_zh-CN.md)
 
 Versions follow SemVer. During 0.x, minor releases may change the API; check this file before upgrading.
 
+## Unreleased
+
+Fixes and small additions on top of v0.1.0:
+
+- `internal/store` docs now state explicitly that claim order is undefined: it usually follows
+  `idx_outbox_claim` (approximately earliest-due-first) but that is the optimizer's plan, not a
+  promise. A deliberate non-change: adding `ORDER BY scheduled_at` was tested and rejected — on
+  MySQL 8.4 it triggers a filesort, and under `FOR UPDATE SKIP LOCKED` a filesort locks every
+  matching row instead of stopping at `LIMIT`, which collapses concurrent claiming. Consumers
+  needing order must reassemble with `Message.ID`. No behavior change.
+- Validation error messages for `write.Config.MaxPayload`, `write.Config.NotifyLogInterval` and
+  `drain.Config.StoreLogInterval` now say "must not be negative" instead of "must be > 0";
+  zero stays a valid "use the default" value, only negatives are rejected. Behavior is unchanged.
+- `contrib/redisnotify`: failure logs are now rate-limited per table instead of sharing one global
+  window, so one flapping table no longer swallows another table's failure logs. New options
+  `WithQueueSize` (pending-queue capacity, default 1024) and `WithWarnLogInterval` (failure-log
+  window, per table, default 10s); zero means the default and negatives are rejected by `New`.
+- The `outbox` package doc example no longer swallows errors; `examples/handlerpublisher` now
+  documents that a handler panic becomes a retryable error, so deterministic failures should
+  return `publish.Permanent(err)` instead of panicking.
+
 ## v0.1.0
 
 Initial release. Transactional Outbox: business writes and message delivery share one database

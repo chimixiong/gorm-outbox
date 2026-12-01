@@ -24,20 +24,27 @@
 //
 // 最小用法：
 //
-//	w, _ := write.NewWriter(&write.Config{Table: "orders_outbox"})
+//	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
+//	if err != nil {
+//		return err
+//	}
 //	if err := w.Migrate(db); err != nil { // 建表；生产环境由发布任务单点执行
 //		return err
 //	}
-//	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+//	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 //		return w.Insert(ctx, tx, message.NewMessage(payload, message.WithRoute("order.created")))
 //	})
-//	if err == nil {
-//		w.Notify(ctx) // 事务提交成功后再通知
+//	if err != nil {
+//		return err
 //	}
+//	w.Notify(ctx) // 事务提交成功后再通知
 //
-//	d, _ := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
+//	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 //		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 //			return make([]error, len(msgs))
 //		}))
-//	_ = d.Run(ctx)
+//	if err != nil {
+//		return err
+//	}
+//	return d.Run(ctx)
 package outbox

@@ -4,6 +4,23 @@
 
 版本号遵循 SemVer。0.x 阶段小版本之间可能有 API 调整，升级前请对照本文件。
 
+## 未发布
+
+v0.1.0 之上的修复与小补充：
+
+- `internal/store` 文档明确写出领取顺序未定义：实际顺序通常随 `idx_outbox_claim` 的索引序
+  （近似先到期先领），但这是优化器计划的结果，不是承诺。有意不加排序：实测 MySQL 8.4 下
+  `ORDER BY scheduled_at` 会触发 filesort，filesort 会让 `FOR UPDATE SKIP LOCKED` 锁住全部
+  匹配行而不是读满 LIMIT 即停，并发领取直接坍缩，因此拒绝该改法。需要顺序的消费端用
+  `Message.ID` 重组。行为不变。
+- `write.Config.MaxPayload`、`write.Config.NotifyLogInterval` 与 `drain.Config.StoreLogInterval`
+  的校验错误信息由「必须 > 0」改为「不能为负」：0 仍是合法的「用默认值」，只拒绝负数。行为不变。
+- `contrib/redisnotify`：失败日志改为按表独立限流，一张表的抖动不再吞掉另一张表的失败日志。
+  新增选项 `WithQueueSize`（待发布缓冲区容量，默认 1024）与 `WithWarnLogInterval`（失败日志
+  窗口，按表独立，默认 10s）；0 表示默认值，负数会让 `New` 返回 error。
+- `outbox` 包文档示例不再吞错误；`examples/handlerpublisher` 补充说明：handler panic 会被
+  兜底成可重试错误，确定性失败应自己返回 `publish.Permanent(err)`，不要靠 panic 表达。
+
 ## v0.1.0
 
 首个版本。事务性 Outbox：把业务写入与消息投递放进同一个数据库事务，再由后台

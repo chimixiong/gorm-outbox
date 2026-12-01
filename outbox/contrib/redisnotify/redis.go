@@ -39,8 +39,11 @@ type Notifier struct {
 	last map[string]time.Time
 	// subs 是每张表的订阅通道，一个表只起一个订阅 goroutine。
 	subs map[string]*sub
-	// loggedAt 是最近一次失败日志时间，固定 10s 窗口避免刷屏。
-	loggedAt time.Time
+	// loggedAt 是每张表最近一次失败日志时间，配合 warnWindow 按表独立限流，
+	// 避免一张表抖动时吞掉另一张表的失败日志。
+	loggedAt map[string]time.Time
+	// warnWindow 是发布失败日志的限流窗口，默认 10s；WithWarnLogInterval 可改。
+	warnWindow time.Duration
 	// closed 标记 Close 已开始，防止之后还有 Subscribe 调用 wg.Add。
 	closed bool
 
@@ -54,43 +57,80 @@ type sub struct {
 	ch chan struct{}
 }
 
-// Option 配置 Notifier。
-type Option func(*Notifier)
-
-// WithChannelPrefix 设置 channel 前缀，默认 "outbox:wake:"。
-func WithChannelPrefix(p string) Option { return func(n *Notifier) { n.prefix = p } }
-
-// WithMinGap 设置同一张表的最小发布间隔，默认 20ms。
-func WithMinGap(d time.Duration) Option { return func(n *Notifier) { n.minGap = d } }
-
-// WithPublishTimeout 设置单次 PUBLISH 超时，默认 200ms。
-func WithPublishTimeout(d time.Duration) Option {
-	return func(n *Notifier) { n.publishTimeout = d }
+// settings 是 New 组装 Notifier 前的可选项集合。
+type settings struct {
+	prefix         string
+	minGap         time.Duration
+	publishTimeout time.Duration
+	queueSize      int
+	warnWindow     time.Duration
+	logger         outboxlog.Logger
 }
 
-// WithLogger 设置日志实现，默认取 outbox/log 的全局默认。
-func WithLogger(l outboxlog.Logger) Option { return func(n *Notifier) { n.logger = l } }
+// Option 配置 Notifier 的构造参数。
+type Option func(*settings)
 
-// New 基于 Redis pub/sub 构造 Notifier；调用方负责 Close。client 不能为 nil。
+// WithChannelPrefix 设置 channel 前缀，默认 "outbox:wake:"。
+func WithChannelPrefix(p string) Option { return func(s *settings) { s.prefix = p } }
+
+// WithMinGap 设置同一张表的最小发布间隔，默认 20ms。
+func WithMinGap(d time.Duration) Option { return func(s *settings) { s.minGap = d } }
+
+// WithPublishTimeout 设置单次 PUBLISH 超时，默认 200ms。
+func WithPublishTimeout(d time.Duration) Option { return func(s *settings) { s.publishTimeout = d } }
+
+// WithQueueSize 设置待发布缓冲区容量，默认 1024；0 表示默认，负数报错。
+func WithQueueSize(size int) Option { return func(s *settings) { s.queueSize = size } }
+
+// WithWarnLogInterval 设置发布失败日志的限流窗口，按表独立，默认 10s；0 表示默认，负数报错。
+func WithWarnLogInterval(d time.Duration) Option { return func(s *settings) { s.warnWindow = d } }
+
+// WithLogger 设置日志实现，默认取 outbox/log 的全局默认。
+func WithLogger(l outboxlog.Logger) Option { return func(s *settings) { s.logger = l } }
+
+// New 基于 Redis pub/sub 构造 Notifier；调用方负责 Close。client 不能为 nil，
+// WithQueueSize / WithWarnLogInterval 传负数时返回 error。
 func New(client redis.UniversalClient, opts ...Option) (*Notifier, error) {
 	if client == nil {
 		return nil, errors.New("outbox: redisnotify.New 的 client 不能为 nil")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	n := &Notifier{
-		client:         client,
+	cfg := settings{
 		prefix:         "outbox:wake:",
 		minGap:         20 * time.Millisecond,
 		publishTimeout: 200 * time.Millisecond,
+		queueSize:      1024,
+		warnWindow:     10 * time.Second,
 		logger:         outboxlog.DefaultLogger(),
-		queue:          make(chan string, 1024),
-		last:           make(map[string]time.Time),
-		subs:           make(map[string]*sub),
-		ctx:            ctx,
-		cancel:         cancel,
 	}
 	for _, opt := range opts {
-		opt(n)
+		opt(&cfg)
+	}
+	if cfg.queueSize < 0 {
+		return nil, fmt.Errorf("outbox: WithQueueSize 不能为负, 实际 %d", cfg.queueSize)
+	}
+	if cfg.queueSize == 0 {
+		cfg.queueSize = 1024
+	}
+	if cfg.warnWindow < 0 {
+		return nil, fmt.Errorf("outbox: WithWarnLogInterval 不能为负, 实际 %s", cfg.warnWindow)
+	}
+	if cfg.warnWindow == 0 {
+		cfg.warnWindow = 10 * time.Second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &Notifier{
+		client:         client,
+		prefix:         cfg.prefix,
+		minGap:         cfg.minGap,
+		publishTimeout: cfg.publishTimeout,
+		logger:         cfg.logger,
+		queue:          make(chan string, cfg.queueSize),
+		last:           make(map[string]time.Time),
+		loggedAt:       make(map[string]time.Time),
+		subs:           make(map[string]*sub),
+		warnWindow:     cfg.warnWindow,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	n.wg.Add(1)
 	go n.dispatchLoop()
@@ -204,14 +244,15 @@ func (n *Notifier) publish(table string) {
 	}
 }
 
-// logWarn 以固定 10s 窗口记一条发布失败日志：Redis 抖动时不能刷屏。
+// logWarn 按表独立的时间窗记一条发布失败日志：Redis 抖动时不能刷屏，
+// 一张表的失败也不吞掉另一张表的日志。
 func (n *Notifier) logWarn(table string, err error) {
 	n.mu.Lock()
-	if time.Since(n.loggedAt) < 10*time.Second {
+	if time.Since(n.loggedAt[table]) < n.warnWindow {
 		n.mu.Unlock()
 		return
 	}
-	n.loggedAt = time.Now()
+	n.loggedAt[table] = time.Now()
 	n.mu.Unlock()
 	n.logger.Warn("outbox: redis 唤醒发布失败（仅影响延迟）", "table", table, "error", err)
 }

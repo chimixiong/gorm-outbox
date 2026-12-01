@@ -102,6 +102,8 @@ func TestOptionWiring(t *testing.T) {
 		WithChannelPrefix("wake:"),
 		WithMinGap(5*time.Millisecond),
 		WithPublishTimeout(50*time.Millisecond),
+		WithQueueSize(8),
+		WithWarnLogInterval(time.Minute),
 		WithLogger(logger),
 	)
 	if err != nil {
@@ -118,8 +120,39 @@ func TestOptionWiring(t *testing.T) {
 	if n.publishTimeout != 50*time.Millisecond {
 		t.Errorf("publishTimeout = %s", n.publishTimeout)
 	}
+	if n.warnWindow != time.Minute {
+		t.Errorf("warnWindow = %s", n.warnWindow)
+	}
+	if cap(n.queue) != 8 {
+		t.Errorf("queue 容量 = %d, want 8", cap(n.queue))
+	}
 	if n.logger != logger {
 		t.Error("logger 未生效")
+	}
+}
+
+// TestNewOptionDefaults 验证 WithQueueSize / WithWarnLogInterval 传 0 时保持默认值。
+func TestNewOptionDefaults(t *testing.T) {
+	n, err := New(&fakeRedis{}, WithQueueSize(0), WithWarnLogInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if cap(n.queue) != 1024 {
+		t.Fatalf("queue 容量 = %d, want 1024", cap(n.queue))
+	}
+	if n.warnWindow != 10*time.Second {
+		t.Fatalf("warnWindow = %s, want 10s", n.warnWindow)
+	}
+}
+
+// TestNewRejectsNegativeOptions 验证 WithQueueSize / WithWarnLogInterval 传负数时报错。
+func TestNewRejectsNegativeOptions(t *testing.T) {
+	if _, err := New(&fakeRedis{}, WithQueueSize(-1)); err == nil {
+		t.Fatal("WithQueueSize(-1) 应报错")
+	}
+	if _, err := New(&fakeRedis{}, WithWarnLogInterval(-time.Second)); err == nil {
+		t.Fatal("WithWarnLogInterval(-1s) 应报错")
 	}
 }
 
@@ -162,13 +195,33 @@ func TestPublishFailureLogsOncePerWindow(t *testing.T) {
 	}
 }
 
+// TestPublishFailureLogsPerTable 验证失败日志按表独立限流：一张表的抖动不吞掉另一张表的日志。
+func TestPublishFailureLogsPerTable(t *testing.T) {
+	client := &fakeRedis{err: errors.New("redis down")}
+	logger := &captureLogger{}
+	n, err := New(client, WithLogger(logger), WithMinGap(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	n.publish("orders_outbox")
+	n.publish("payments_outbox")
+
+	if got := logger.warningCount(); got != 2 {
+		t.Fatalf("失败日志条数 = %d, want 2（两张表各一条）", got)
+	}
+}
+
 // TestNotifyQueueFullDropsAndCounts 验证队列满时 Notify 不阻塞，丢弃并累计计数。
 func TestNotifyQueueFullDropsAndCounts(t *testing.T) {
 	logger := &captureLogger{}
 	n := &Notifier{
-		queue:  make(chan string),
-		ctx:    context.Background(),
-		logger: logger,
+		queue:      make(chan string),
+		ctx:        context.Background(),
+		logger:     logger,
+		loggedAt:   make(map[string]time.Time),
+		warnWindow: time.Second,
 	}
 	for i := 0; i < 2; i++ {
 		if err := n.Notify(context.Background(), "orders_outbox"); err != nil {

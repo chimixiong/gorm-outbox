@@ -138,7 +138,8 @@ defer rn.Close() // 等 Writer/Drainer 都停止后再关
 - Subscriber 通道关闭只停止唤醒，Drainer 继续轮询，不会退出。
 - `redisnotify` 的 `Notify` 永不阻塞调用方；队列满时丢弃并累加 `Dropped()`，只影响延迟。
   可调选项：`WithChannelPrefix`（默认 `outbox:wake:`）、`WithMinGap`（默认 20ms）、
-  `WithPublishTimeout`（默认 200ms）、`WithLogger`。
+  `WithPublishTimeout`（默认 200ms）、`WithQueueSize`（默认 1024）、`WithWarnLogInterval`
+  （失败日志限流窗口，按表独立，默认 10s）、`WithLogger`。选项传负数时 `New` 返回 error。
 - 唤醒信号本身可能丢、可能重复；不要把它当投递确认。
 
 ## 日志

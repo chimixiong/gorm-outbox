@@ -61,6 +61,12 @@ type ClaimQuery struct {
 
 // Claim 领取一批待投递消息：一个短事务里选行并打租约，然后立刻提交。
 //
+// 领取顺序未定义：实际顺序通常随 idx_outbox_claim 的索引序（近似先到期先领），
+// 但这是优化器计划的结果，不是承诺；小表或计划变化时可能按主键序，多实例并发时更无顺序可言。
+// 不要加 ORDER BY：实测 MySQL 8.4 下 ORDER BY scheduled_at 即触发 filesort，
+// filesort 会让 FOR UPDATE SKIP LOCKED 锁住全部匹配行而不是读满 LIMIT 即停，
+// 破坏多实例协作。需要顺序时在消费端用 Message.ID 重组。
+//
 // 副作用：attempts 在领取时自增（崩溃也计数），返回的 Message.Attempts 已含本次，
 // 同时作为 applyPlan 写回的 fencing token。
 //

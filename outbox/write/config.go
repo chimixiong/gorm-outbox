@@ -26,7 +26,7 @@ func (c *Config) Validate() error {
 		c.MaxPayload = store.ModelLimit.Payload
 	}
 	if c.MaxPayload < 0 {
-		return fmt.Errorf("outbox: Config.MaxPayload 必须 > 0, 实际 %d", c.MaxPayload)
+		return fmt.Errorf("outbox: Config.MaxPayload 不能为负, 实际 %d", c.MaxPayload)
 	}
 	if c.MaxPayload > store.ModelLimit.Payload {
 		return fmt.Errorf("outbox: Config.MaxPayload 不能超过 %d 字节, 实际 %d", store.ModelLimit.Payload, c.MaxPayload)
@@ -35,7 +35,7 @@ func (c *Config) Validate() error {
 		c.NotifyLogInterval = 10 * time.Second
 	}
 	if c.NotifyLogInterval < 0 {
-		return fmt.Errorf("outbox: Config.NotifyLogInterval 必须 > 0, 实际 %s", c.NotifyLogInterval)
+		return fmt.Errorf("outbox: Config.NotifyLogInterval 不能为负, 实际 %s", c.NotifyLogInterval)
 	}
 	table := store.Config{Table: c.Table}
 	return table.Validate()

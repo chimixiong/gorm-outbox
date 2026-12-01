@@ -54,7 +54,7 @@ type Config struct {
 	// equal jitter 后实际等待落在 [d/2, d)。
 	BackoffMax time.Duration
 
-	// StoreLogInterval 是数据库错误日志的限流窗口。0 表示默认 10s；其他值必须大于 0。
+	// StoreLogInterval 是数据库错误日志的限流窗口。0 表示默认 10s，负数报错。
 	StoreLogInterval time.Duration
 }
 
@@ -110,7 +110,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("outbox: Config.Route 超过 %d 字符: %d", store.ModelLimit.Route, utf8.RuneCountInString(c.Route))
 	}
 	if c.StoreLogInterval < 0 {
-		return fmt.Errorf("outbox: Config.StoreLogInterval 必须 > 0, 实际 %s", c.StoreLogInterval)
+		return fmt.Errorf("outbox: Config.StoreLogInterval 不能为负, 实际 %s", c.StoreLogInterval)
 	}
 	if c.Workers < 1 {
 		return fmt.Errorf("outbox: Config.Workers 必须 >= 1, 实际 %d", c.Workers)

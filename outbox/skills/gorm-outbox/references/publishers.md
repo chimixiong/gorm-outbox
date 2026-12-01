@@ -157,6 +157,9 @@ func (p *Publisher) publishOne(ctx context.Context, m *message.Message) error {
 }
 ```
 
+Handler panic 会被兜底成可重试错误；确定性失败（坏 payload、非法字段）应在 Handler 里显式返回
+`publish.Permanent(err)`，不要靠 panic 表达，否则会重试到 `MaxAttempts` 才进死信。
+
 没有 broker 的场景可以直接用 handler Publisher；进程崩溃时未投递的消息仍在表里，重启后继续投递。
 
 ## 透传 ID、Headers 与 trace

@@ -13,6 +13,10 @@ import (
 )
 
 // Handler 处理一条消息。返回 publish.Permanent(err) 表示不要重试。
+//
+// panic 会被 PublishEach 兜底成该条的可重试错误：确定性失败（坏 payload、非法字段）
+// 不要靠 panic 表达，请在 Handler 里自己返回 publish.Permanent(err)，
+// 否则该消息会重试到 MaxAttempts 才进死信。
 type Handler func(ctx context.Context, msg *message.Message) error
 
 // Publisher 按 route 分发到本地 handler。
