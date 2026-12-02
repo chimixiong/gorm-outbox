@@ -154,8 +154,8 @@ UPDATE orders_outbox
 
 | 现象 | 可能原因 | 下一步 |
 | --- | --- | --- |
-| `pending_due` 高、`locked` 接近 `pending_due` | Publisher 慢/卡住，租约未到期 | 看 `PublishTimeout`、下游延迟、`outbox: 消息投递失败` 日志 |
-| `pending_due` 高、`locked` 低 | Drainer 没跑、table 不一致、route 不匹配 | 核对启动日志的 `table`/`route`；`SELECT DISTINCT route` |
+| `pending_due` 高、`locked` 先高后回落，`attempts` 停滞 | Publisher 卡住，worker 被占满；租约过期后 `locked` 回落 | 看 `due_age_seconds` 是否持续上升、`attempts` 是否停止增长；Go 无法强杀不返回的 Publisher，按适配器事故处理（超时、阻塞的 SDK 调用） |
+| `pending_due` 高、`locked` 低 | Drainer 没跑、table 不一致、route 不匹配 | 核对启动日志的 `table`/`route`；`SELECT DISTINCT route`（route 按列 collation 比较，`_ci` 下大小写不区分） |
 | 某 route 有积压，其他正常 | 该 route 的 Drainer 或下游故障 | 按 route 查 `last_error`，单独处理 |
 | 所有 `scheduled_at` 都在未来 | 连续失败进入退避 | `SELECT last_error, COUNT(*) ... WHERE dead_at IS NULL GROUP BY last_error` |
 | 重启后出现死信 | 崩溃循环推高 `attempts` 到 `MaxAttempts` | 先稳定进程；必要时调高 `MaxAttempts`，再重放 |

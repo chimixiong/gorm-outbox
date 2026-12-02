@@ -27,8 +27,10 @@ The `Makefile` uses `golangci-lint` and `govulncheck` from `PATH`; override them
 `GOLANGCI_LINT=/path/to/golangci-lint` or `GOVULNCHECK=/path/to/govulncheck`. `make test` runs the unit
 tests only, and `make lint` / `make vuln` run the two static checks independently. `govulncheck` also
 scans the active Go toolchain, so use the latest patch release of Go. Integration tests skip
-themselves when `OUTBOX_TEST_DSN` is unset. See [`deploy/README.md`](deploy/README.md) for the compose
-stack, ports and the time zone requirements of the DSN.
+themselves when `OUTBOX_TEST_DSN` is unset. `outbox/contrib/otelprop` also has a fuzz target:
+`go test -fuzz FuzzParseTraceparent -fuzztime 10s ./outbox/contrib/otelprop`. See
+[`deploy/README.md`](deploy/README.md) for the compose stack, ports and the time zone requirements of
+the DSN.
 
 Reference numbers, for a sense of magnitude only (not an SLA, measured on a local machine against
 MySQL 8.4 with 200 iterations):
@@ -149,11 +151,11 @@ not scan the whole table.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on Go 1.26 and 1.27. Each job runs, in order: a dependency check that
-keeps `go-redis`, `otel`, `prometheus` and Kafka clients out of the core packages, a `gofmt -l .`
-check, `go build ./...`, `go vet ./...`, and `go test -race -count=1 ./...` against a MySQL 8.4
-service container. Locally,
-`make check` runs the same build/format/test checks plus `golangci-lint` (which includes `govet`)
-and `govulncheck`.
+`.github/workflows/ci.yml` runs on Go 1.26 and 1.27 against MySQL 8.0 and 8.4 service containers. The
+test job runs, in order: a dependency check that keeps `go-redis`, `otel`, `prometheus` and Kafka
+clients out of the core packages, a `gofmt -l .` check, `go build ./...`, `go vet ./...`, and
+`go test -race -count=1 ./...`. A separate lint job runs `golangci-lint` and `govulncheck`, the same
+checks as local `make lint` and `make vuln`.
 
-Versioning follows SemVer, and `CHANGELOG.md` is updated by hand for every release.
+Versioning follows SemVer, and `CHANGELOG.md` is updated by hand for every release; the full checklist
+lives in [`RELEASING.md`](RELEASING.md), and vulnerability reports follow [`SECURITY.md`](SECURITY.md).

@@ -26,6 +26,8 @@ make bench
 `GOLANGCI_LINT=/path/to/golangci-lint` 或 `GOVULNCHECK=/path/to/govulncheck` 覆盖。`make test`
 只跑单元测试，`make lint` / `make vuln` 分别运行两项静态检查。`govulncheck` 会同时扫描当前 Go
 工具链及其标准库，请使用最新 patch 版本。未设置 `OUTBOX_TEST_DSN` 时，集成测试会自动跳过。
+`outbox/contrib/otelprop` 另有一个 fuzz 目标：
+`go test -fuzz FuzzParseTraceparent -fuzztime 10s ./outbox/contrib/otelprop`。
 Compose 栈、端口与 DSN 时区要求见 [`deploy/README.md`](deploy/README.md)。
 
 下面的参考数字只用于建立量级感，不是 SLA；测量环境是本机 MySQL 8.4，迭代 200 次：
@@ -138,10 +140,10 @@ Claim 使用 `(route, dead_at, scheduled_at)` 索引。修改 Claim 查询后，
 
 ## CI
 
-`.github/workflows/ci.yml` 在 Go 1.26 与 1.27 上运行。每个 job 依次执行：检查核心包没有引入
-`go-redis`、`otel`、`prometheus` 或 Kafka 客户端，运行 `gofmt -l .`、`go build ./...`、
-`go vet ./...`，并在 MySQL 8.4 service container 上运行 `go test -race -count=1 ./...`。
-本地 `make check` 会运行相同的构建、
-格式与测试检查，并额外运行 `golangci-lint`（含 `govet`）与 `govulncheck`。
+`.github/workflows/ci.yml` 在 Go 1.26 与 1.27 上运行，并覆盖 MySQL 8.0 与 8.4 两种 service container。
+测试 job 依次执行：检查核心包没有引入 `go-redis`、`otel`、`prometheus` 或 Kafka 客户端，
+运行 `gofmt -l .`、`go build ./...`、`go vet ./...`，再运行 `go test -race -count=1 ./...`。
+独立的 lint job 运行 `golangci-lint` 与 `govulncheck`，与本地 `make lint`、`make vuln` 一致。
 
-版本号遵循 SemVer，每次发布都由人工更新 `CHANGELOG.md` 与 `CHANGELOG_zh-CN.md`。
+版本号遵循 SemVer，每次发布都由人工更新 `CHANGELOG.md` 与 `CHANGELOG_zh-CN.md`；完整流程见
+[`RELEASING.md`](RELEASING.md)，漏洞上报见 [`SECURITY.md`](SECURITY.md)。

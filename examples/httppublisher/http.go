@@ -1,6 +1,8 @@
 // Package httppublisher 是一个把 outbox 消息投递到 HTTP 端点的 Publisher 示例。
 //
 // route 即完整 URL；4xx（408/425/429 除外）视为永久失败，5xx/网络错误可重试。
+// 请求头 Content-Type 固定为 application/octet-stream，outbox-id 固定为 Message.ID；消息头里
+// 同名键会被跳过，不能覆盖它们。
 package httppublisher
 
 import (
@@ -10,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/chimixiong/gorm-outbox/outbox/message"
 	"github.com/chimixiong/gorm-outbox/outbox/publish"
@@ -34,6 +37,12 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 	return publish.PublishEach(ctx, msgs, p.publishOne)
 }
 
+// isReservedHeader 报告 k 是否由适配器自己设置。
+// 保留键不能让业务消息头覆盖或产生重复：Content-Type 固定为 octet-stream，outbox-id 始终是 Message.ID。
+func isReservedHeader(k string) bool {
+	return strings.EqualFold(k, "Content-Type") || strings.EqualFold(k, "outbox-id")
+}
+
 // publishOne 发一次 POST：2xx 成功，408/425/429 与网络错误可重试，其余 4xx 永久失败，5xx 可重试。
 func (p *Publisher) publishOne(ctx context.Context, msg *message.Message) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, msg.Route, bytes.NewReader(msg.Payload))
@@ -43,6 +52,9 @@ func (p *Publisher) publishOne(ctx context.Context, msg *message.Message) error 
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("outbox-id", strconv.FormatInt(msg.ID, 10))
 	for _, h := range msg.Headers {
+		if isReservedHeader(h.Key) {
+			continue
+		}
 		req.Header.Add(h.Key, h.Value)
 	}
 

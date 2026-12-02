@@ -39,7 +39,7 @@ go get github.com/chimixiong/gorm-outbox
 | --- | --- |
 | Delivery | **At-least-once**. Duplicates are expected input, so consumers must be idempotent |
 | Ordering | **No ordering at all**, not even with a single instance or `Workers=1` |
-| Deduplication | Not done by the library. `Message.ID` is provided (monotonic within a table) |
+| Deduplication | Not done by the library. `Message.ID` is provided (single-table AUTO_INCREMENT: usually increasing, but not guaranteed across primary failover or manual fixes) |
 | Wakeups | None. The Drainer polls on `IdleInterval`; latency has a floor of one interval |
 | Success | The row is deleted immediately, so table size tracks the current backlog only |
 | Failure | Exponential backoff with equal jitter. `Permanent(err)` goes straight to dead letters, as does reaching `MaxAttempts` total claims (first delivery included) |
@@ -54,13 +54,13 @@ headers and map it inside your own Publisher; the library deliberately has no `m
 
 ```mermaid
 flowchart TD
-  subgraph WRITE [Producer (business service)]
+  subgraph WRITE["Producer (business service)"]
     BIZ["Business write"] --> TX["Same database transaction"]
     INSERT["Writer.Insert()<br/>INSERT outbox row"] --> TX
     TX -->|commit| OK["Transaction committed"]
   end
 
-  subgraph DRAIN [Delivery (Drainer)]
+  subgraph DRAIN["Delivery (Drainer)"]
     WAIT["Poll every IdleInterval"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>lease + attempts+1"]
     CLAIM --> PUB["Publisher.Publish(ctx, batch)<br/>outside the transaction, per-message results"]
     PUB --> RESULT{"Per-message result"}
@@ -205,13 +205,19 @@ old tables. It does not alter an existing index definition. Rebuild old indexes 
 Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]{0,63}$` and stay within 64 characters.
 `NewWriter` and `NewDrainer` validate it at construction; `Migrate` and `Requeue` reuse the already-bound table.
 
+`route` is compared with the column collation, normally inherited from the database default
+(`utf8mb4_0900_ai_ci` on MySQL 8; check `SHOW FULL COLUMNS` if the table was created by hand): case
+variants are the same route, while trailing spaces depend on the collation's `PAD_ATTRIBUTE`
+(`NO PAD` collations treat them as different). The write side does not normalize routes, so use one
+spelling per flow.
+
 ## API cheatsheet
 
 | Purpose | Symbols |
 | --- | --- |
 | Schema | `Writer.Migrate(ctx, db)` |
 | Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader`, `Insert` |
-| Deliver | `drain.NewDrainer`, `Run`/`Close`/`RunOnce`/`RunOnceRoute` |
+| Deliver | `drain.NewDrainer`, `Run`/`Close` |
 | Operate | `Writer.Requeue` to replay dead letters |
 | Adapt | `publish.Publisher`, `PublishFunc`, `PublishEach`, `Permanent`/`IsPermanent` |
 | Logging | `log.Logger`, `log.SetLogger` |
@@ -253,7 +259,7 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 | `Insert` with a transaction from another database instance | No cross-database atomicity; the message can commit independently | No; same-database atomicity is the caller responsibility |
 | `Insert` after the transaction committed | Back to dual writes; a database success with an outbox failure loses the message | No, code review only |
 | `write.Config.Table` differs from `drain.Config.Table` | Writing table A while the Drainer watches table B, nothing is delivered | No, compare Writer/Drainer startup logs (both print `table`) |
-| `Message.Route` differs from `Config.Route` | Never delivered | No, startup logs plus `SELECT DISTINCT route` |
+| `Message.Route` differs from `Config.Route` | Never delivered, unless the two values compare equal under the column collation (case variants on a `_ci` collation) | No, startup logs plus `SELECT DISTINCT route` |
 | Stuffing large blobs into the payload | Table bloat and permanent downstream failures | Yes, the write side rejects it |
 | Using `Claim` for inspection | Takes leases and burns `attempts`, disturbing delivery | No, use operational SQL |
 | Clearing the outbox by hand to roll back | Undelivered messages are lost | No, stop the Drainer instead |
@@ -265,6 +271,11 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 Alert on `due_age_seconds` (how long the oldest due row without an active lease has waited, from the query below); treat
 `pending_due` as secondary. **Do not alert on the total row count or the oldest created time**: they
 include future rows that are merely backing off, so the alert stays high forever.
+
+Do not rely on `locked` alone: leases expire after `Lease`, so `locked` falls back to 0 while the
+blocked batch is still unpublished. The durable signal is `due_age_seconds` rising while `attempts`
+stops increasing on the backlog and the process is alive: workers are blocked inside `Publish`, and Go
+cannot kill that goroutine, so treat it as an adapter incident (timeouts, blocking SDK calls).
 
 ### Cross-table inspection
 
@@ -357,7 +368,10 @@ in the payload or headers.
 - One Drainer per route: start one Drainer per route value; several instances may share the same
   `(table, route)` because claims are guarded by `FOR UPDATE SKIP LOCKED` and leases.
 - Rows are deleted on success, so there is no delivery history.
-- `PublishTimeout` is best effort; duplicate protection comes from the lease plus the `attempts` fence.
+- `PublishTimeout` is best effort and only works when the Publisher returns within it; duplicate
+  protection comes from the lease plus the `attempts` fence. A Publisher that ignores the deadline
+  blocks its worker indefinitely: Go cannot kill the goroutine, and `Close` can only wait for its own
+  ctx.
 - `WritebackTimeout` bounds writeback after cancellation. The claim window covers publish plus
   writeback, so `Validate` requires `Lease > PublishTimeout + WritebackTimeout`.
 - Dead-only queries and cleanup scan by `dead_at` without a dedicated index; run cleanup in small batches.

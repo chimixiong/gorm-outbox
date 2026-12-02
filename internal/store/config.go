@@ -27,7 +27,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("outbox: 表名非法 %q（要求 ^[a-z][a-z0-9_]{0,%d}$）", c.Table, ModelLimit.TableName-1)
 	}
 	if !strings.HasSuffix(c.Table, "_outbox") {
-		return fmt.Errorf("outbox: 表名必须以 _outbox 结尾, 实际 %q", c.Table)
+		return fmt.Errorf("outbox: 表名必须以 _outbox 结尾，实际 %q", c.Table)
 	}
 	return nil
 }

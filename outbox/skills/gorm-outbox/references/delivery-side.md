@@ -64,13 +64,13 @@ if err := d.Close(closeCtx); err != nil {
   因此停机时**不要**只取消 `Run` 的 ctx 就退出，也不要用被取消的 ctx 调 `Close`；如果传入的
   ctx 已结束，`Close` 会返回 `ctx.Err()`，即使 worker 恰好同时完成。
 - 下游故障、Publisher 报错、数据库写回失败都不会让 `Run` 返回，只影响延迟。
-- `RunOnce(ctx)` 跑一轮并返回领取条数，使用 `Config.Route`；`RunOnceRoute(ctx, route)` 可覆盖 route，
-  route 为空表示本表所有 route。两者都用于测试/手动排空；它们不参与 `Close` 的等待，建议在 Run
-  未启动或已停止时调用。
 
 ## 路由与部署拓扑
 
 - 一张表可以承载多个 route；每个 route 必须有自己的 Drainer。
+- route 按列 collation 比较，不做字节比较、也不规范化：`_ci` collation 下大小写变体算同一条 route，
+  尾随空格是否敏感取决于 `PAD_ATTRIBUTE`（`NO PAD` 敏感）。同一业务流只用一种拼写，否则
+  `SELECT DISTINCT route` 与启动日志都会误导排查。
 - 不要指望一个 Drainer 覆盖所有 route：它的 Claim 固定过滤 `Config.Route`。
 - 同一个 `(表, route)` 可以起多个实例/多个 Drainer，靠 `FOR UPDATE SKIP LOCKED` 与租约协作，
   不需要额外协调。
@@ -130,8 +130,7 @@ Drainer 不信任 Publisher 的返回值：
 - 只有轮询：每个 worker 跑一轮后按本轮结果选 `IdleInterval` / `ErrorInterval` / `MinRetryInterval`
   再睡一轮，没有订阅、推送或 broker 唤醒。
 - `IdleInterval` 是无积压时的唯一触发源，也是延迟下限；调小它换更低延迟，代价是更频繁的空 Claim。
-- 不要自己另起 goroutine 去调用 `RunOnce`/`RunOnceRoute` 模拟唤醒：它会绕过 `Run` 的生命周期与
-  `Close` 的等待。
+- 不要用查表或自行补投来替代 Drainer：成功即删、写回有窗口，表里的行状态不能直接推断投递结果。
 
 ## 日志
 

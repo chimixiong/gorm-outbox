@@ -73,6 +73,37 @@ func TestPublishDuplicateHeaders(t *testing.T) {
 	}
 }
 
+// TestPublishReservedHeaders 验证保留头由适配器拥有：消息头不能覆盖或重复 outbox-id 与 Content-Type。
+func TestPublishReservedHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Values("outbox-id"); len(got) != 1 || got[0] != "7" {
+			t.Errorf("outbox-id = %v, want [7]", got)
+		}
+		if got := r.Header.Values("Content-Type"); len(got) != 1 || got[0] != "application/octet-stream" {
+			t.Errorf("Content-Type = %v, want [application/octet-stream]", got)
+		}
+		if got := r.Header.Get("X-Test"); got != "keep" {
+			t.Errorf("X-Test = %q, want keep", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	err := New(srv.Client()).Publish(context.Background(), []*message.Message{{
+		ID:      7,
+		Route:   srv.URL,
+		Payload: []byte("x"),
+		Headers: []message.Header{
+			{Key: "outbox-id", Value: "999"},
+			{Key: "Content-Type", Value: "text/plain"},
+			{Key: "X-Test", Value: "keep"},
+		},
+	}})[0]
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestPublishRetryAndTransportErrors 验证 408/425/429 和网络错误可重试，非法 URL 属于永久失败。
 func TestPublishRetryAndTransportErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

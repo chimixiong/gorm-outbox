@@ -97,8 +97,8 @@ func setupTable(t *testing.T) (*gorm.DB, string) {
 // insertMessages 插入测试行，并把接近当前时间的 scheduled_at 设为已到期。
 func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...Model) []int64 {
 	t.Helper()
-	var dbNow time.Time
-	if err := db.Raw("SELECT NOW(3)").Scan(&dbNow).Error; err != nil {
+	var dbTime time.Time
+	if err := db.Raw("SELECT NOW(3)").Scan(&dbTime).Error; err != nil {
 		t.Fatalf("读取数据库时间: %v", err)
 	}
 	appNow := time.Now()
@@ -106,7 +106,7 @@ func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...Model) []in
 		// 测试机与数据库时钟可能有毫秒级偏差。未指定或接近当前时间的行按数据库时钟
 		// 设为已到期，避免 Claim 因 scheduled_at 比 NOW(3) 晚一点点而偶发跳过。
 		if rows[i].ScheduledAt.IsZero() || absDuration(rows[i].ScheduledAt.Sub(appNow)) < 5*time.Second {
-			rows[i].ScheduledAt = dbNow.Add(-time.Second)
+			rows[i].ScheduledAt = dbTime.Add(-time.Second)
 		}
 	}
 	if err := db.Table(table).Create(&rows).Error; err != nil {
@@ -117,6 +117,16 @@ func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...Model) []in
 		ids[i] = rows[i].ID
 	}
 	return ids
+}
+
+// dbNow 读取数据库时钟，用于断言数据库写入的时间列，避免与容器时钟漂移耦合。
+func dbNow(t *testing.T, db *gorm.DB) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := db.Raw("SELECT NOW(3)").Scan(&now).Error; err != nil {
+		t.Fatalf("读取数据库时间: %v", err)
+	}
+	return now
 }
 
 // absDuration 返回时长绝对值。
@@ -210,7 +220,7 @@ func TestClaim(t *testing.T) {
 	if err := db.Table(table).Select("attempts, locked_until").Where("id = ?", ids[0]).Row().Scan(&attempts, &locked); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 1 || locked == nil || !locked.After(time.Now()) {
+	if attempts != 1 || locked == nil || !locked.After(dbNow(t, db)) {
 		t.Fatalf("db attempts=%d locked=%v", attempts, locked)
 	}
 
@@ -226,13 +236,56 @@ func TestClaim(t *testing.T) {
 		t.Fatalf("租约恢复后 claimed = %+v", msgs)
 	}
 
-	// Route 留空表示扫描本表所有 route；此时只剩 other 路由的一条到期消息。
+	// Route 留空表示扫描本表所有 route：这是 store 的内部能力，Drainer 永远传 Config.Route。
+	// 此时只剩 other 路由的一条到期消息。
 	msgs, err = s.Claim(context.Background(), db, &ClaimQuery{Limit: 10, Lease: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(msgs) != 1 || msgs[0].ID != ids[1] {
 		t.Fatalf("空 route claimed = %+v, want id=%d", msgs, ids[1])
+	}
+}
+
+// TestClaimRouteFollowsCollation 验证 route 按列 collation 比较，而不是字节相等：
+// 大小写是否敏感、尾随空格是否忽略都由列的 collation 决定，库不做规范化。
+// 断言随实际 collation 调整，避免把测试绑死在某个默认字符集上。
+func TestClaimRouteFollowsCollation(t *testing.T) {
+	db, table := setupTable(t)
+	s := mustStore(t, table)
+	ctx := context.Background()
+	const route = "order.created"
+	insertMessages(t, db, table, Model{Route: route, Payload: []byte("x")})
+
+	var coll string
+	if err := db.Raw("SELECT COLLATION(route) FROM " + table + " LIMIT 1").Scan(&coll).Error; err != nil {
+		t.Fatalf("读取列 collation: %v", err)
+	}
+	var pad string
+	if err := db.Raw("SELECT PAD_ATTRIBUTE FROM information_schema.COLLATIONS WHERE COLLATION_NAME = ?", coll).Scan(&pad).Error; err != nil {
+		t.Fatalf("读取 PAD_ATTRIBUTE: %v", err)
+	}
+	caseSensitive := strings.HasSuffix(coll, "_bin") || strings.HasSuffix(coll, "_cs")
+	padSensitive := pad != "PAD SPACE"
+
+	claim := func(wantRoute string) int {
+		t.Helper()
+		msgs, err := s.Claim(ctx, db, &ClaimQuery{Route: wantRoute, Limit: 10, Lease: time.Minute})
+		if err != nil {
+			t.Fatalf("Claim(%q): %v", wantRoute, err)
+		}
+		return len(msgs)
+	}
+
+	if got := claim("Order.Created"); (got == 0) != caseSensitive {
+		t.Fatalf("collation %s: 大小写变体领取 %d 条，大小写敏感应为 %v", coll, got, caseSensitive)
+	}
+	// 释放上一轮可能打上的租约，让尾随空格用例看到同一行。用 Exec 避免 GORM 顺手写 updated_at。
+	if err := db.Exec("UPDATE " + table + " SET locked_until = NULL, attempts = 0").Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := claim(route + " "); (got == 0) != padSensitive {
+		t.Fatalf("collation %s (%s): 尾随空格领取 %d 条，尾随空格敏感应为 %v", coll, pad, got, padSensitive)
 	}
 }
 
@@ -350,7 +403,7 @@ func TestDeadLetterAndRequeue(t *testing.T) {
 	if deadAt == nil {
 		t.Fatal("dead_at 未设置")
 	}
-	if !scheduled.After(time.Now().AddDate(50, 0, 0)) {
+	if !scheduled.After(dbNow(t, db).AddDate(50, 0, 0)) {
 		t.Fatalf("死信 scheduled_at = %v, want 远未来", scheduled)
 	}
 
@@ -554,10 +607,10 @@ func TestSingleRowWritebacks(t *testing.T) {
 		Row().Scan(&scheduledB, &deadB, &errB); err != nil {
 		t.Fatal(err)
 	}
-	if !scheduledA.After(time.Now()) || errA == nil || *errA != "retry-a" || deadA != nil {
+	if !scheduledA.After(dbNow(t, db)) || errA == nil || *errA != "retry-a" || deadA != nil {
 		t.Fatalf("消息 A 写回错误: scheduled=%v dead=%v err=%v", scheduledA, deadA, errA)
 	}
-	if deadB == nil || errB == nil || *errB != "dead-b" || !scheduledB.After(time.Now().AddDate(50, 0, 0)) {
+	if deadB == nil || errB == nil || *errB != "dead-b" || !scheduledB.After(dbNow(t, db).AddDate(50, 0, 0)) {
 		t.Fatalf("消息 B 写回错误: scheduled=%v dead=%v err=%v", scheduledB, deadB, errB)
 	}
 }

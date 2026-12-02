@@ -49,7 +49,7 @@ func WithHeader(k, v string) MessageOption {
 	return func(m *Message) { m.Headers = append(m.Headers, Header{Key: k, Value: v}) }
 }
 
-// WithHeaders 批量设置消息头（如从 trace 恢复）。
+// WithHeaders 批量追加消息头（如从 trace 恢复）；重复 key 会保留，不覆盖。
 func WithHeaders(hs ...Header) MessageOption {
 	return func(m *Message) { m.Headers = append(m.Headers, hs...) }
 }

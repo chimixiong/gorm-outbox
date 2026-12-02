@@ -8,31 +8,45 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// TestTraceRoundTrip 验证 traceparent 写入与恢复，无有效 span 时不写头。
+// TestTraceRoundTrip 验证 traceparent 与 tracestate 的写入与恢复，无有效 span 时不写头。
 func TestTraceRoundTrip(t *testing.T) {
 	traceID, _ := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
 	spanID, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+	ts, err := trace.ParseTraceState("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+	if err != nil {
+		t.Fatal(err)
+	}
 	sc := trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    traceID,
 		SpanID:     spanID,
 		TraceFlags: trace.FlagsSampled,
+		TraceState: ts,
 	})
 	ctx := trace.ContextWithSpanContext(context.Background(), sc)
 
 	msg := message.NewMessage([]byte("x"), message.WithRoute("r"), WithTrace(ctx))
-	var tp string
+	var tp, gotTS string
 	for _, h := range msg.Headers {
-		if h.Key == "traceparent" {
+		switch h.Key {
+		case "traceparent":
 			tp = h.Value
+		case "tracestate":
+			gotTS = h.Value
 		}
 	}
 	if want := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"; tp != want {
 		t.Fatalf("traceparent = %q, want %q", tp, want)
 	}
+	if gotTS != ts.String() {
+		t.Fatalf("tracestate = %q, want %q", gotTS, ts.String())
+	}
 
 	got := trace.SpanContextFromContext(ContextWithHeaders(context.Background(), msg.Headers))
 	if !got.IsValid() || got.TraceID() != traceID || got.SpanID() != spanID || !got.IsSampled() {
 		t.Fatalf("恢复的 span = %v", got)
+	}
+	if got.TraceState().String() != ts.String() {
+		t.Fatalf("恢复的 tracestate = %q, want %q", got.TraceState().String(), ts.String())
 	}
 
 	// 没有有效 span 时不写头。
@@ -74,6 +88,9 @@ func TestEachAndInvalidHeaders(t *testing.T) {
 		"00-4bf92f3577b34da6a3ce929d0e0e4736-xyz-01",
 		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
 		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz",
+		// W3C 要求 trace id 与 span id 非零。
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
 	} {
 		ctx := ContextWithHeaders(context.Background(), []message.Header{{Key: "traceparent", Value: bad}})
 		if trace.SpanContextFromContext(ctx).IsValid() {
@@ -107,6 +124,44 @@ func TestTraceparentForwardCompatibility(t *testing.T) {
 			t.Fatalf("%q sampled = %v, want %v", tp, sc.IsSampled(), tc.sampled)
 		}
 	}
+}
+
+// TestTracestateInvalidIgnored 验证非法 tracestate 被忽略，traceparent 仍能恢复。
+func TestTracestateInvalidIgnored(t *testing.T) {
+	valid := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	sc := trace.SpanContextFromContext(ContextWithHeaders(context.Background(), []message.Header{
+		{Key: "tracestate", Value: "not-a-tracestate"},
+		{Key: "traceparent", Value: valid},
+	}))
+	if !sc.IsValid() {
+		t.Fatal("非法 tracestate 不应阻止 traceparent 恢复")
+	}
+	if sc.TraceState().Len() != 0 {
+		t.Fatalf("非法 tracestate 不应被采用: %q", sc.TraceState().String())
+	}
+}
+
+// FuzzParseTraceparent 验证任意输入都不会 panic；解析成功时 trace/span ID 必须有效。
+func FuzzParseTraceparent(f *testing.F) {
+	for _, seed := range []string{
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-future",
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-00000000000000000000000000000000-0000000000000000-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
+		"",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, v string) {
+		sc, ok := parseTraceparent(v)
+		if !ok {
+			return
+		}
+		if !sc.TraceID().IsValid() || !sc.SpanID().IsValid() {
+			t.Fatalf("解析成功但 ID 无效: %q -> %v", v, sc)
+		}
+	})
 }
 
 // TestTraceNilInputs 验证 nil ctx / nil message / nil headers 不会 panic。

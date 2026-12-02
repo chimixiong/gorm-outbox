@@ -4,6 +4,39 @@
 
 版本号遵循 SemVer。0.x 阶段小版本之间可能有 API 调整，升级前请对照本文件。
 
+## v0.2.0
+
+面向 0.x 用户的兼容性调整版本：移除一个公开 API、传播 `tracestate`，并修正文档口径。迁移方式见移除条目。
+
+### 新增
+
+- `otelprop` 在 `traceparent` 之外同时传播 `tracestate`：`WithTrace` 写入两个头，
+  `ContextWithHeaders` 两者都恢复。
+
+### 变更
+
+- CI 覆盖 MySQL 8.0 与 8.4，并新增 `golangci-lint` 与 `govulncheck` 检查。
+
+### 修复
+
+- `httppublisher` 不再产生重复的 `Content-Type` 或 `outbox-id`，`kafkapublisher` 不再产生重复的
+  `outbox-id`：保留键由适配器拥有，消息头里的同名键会被跳过。
+- `handlerpublisher.New` 拷贝一份 handler map，构造后修改调用方 map 不会再产生竞争。
+- Drainer 的写回错误补上 `outbox: ` 前缀。
+
+### 文档
+
+- route 按列 collation 匹配：大小写变体可能是同一条 route，尾随空格取决于 `PAD_ATTRIBUTE`。
+- `Message.ID` 只在单表自增序列上保证递增。
+- 公开入口注明 `ctx` 不能为 nil。
+
+### 移除
+
+- `Drainer.RunOnce` 与 `Drainer.RunOnceRoute`。它们在 `Run`/`Close` 的生命周期之外单跑一轮，只返回
+  领取条数而不是投递成功条数，脚本无法区分整批成功与整批失败。迁移方式：用 `Run` 投递（它没有单轮
+  边界）、用 `Close` 停止；只需验证 Publisher 时，直接调用它或走 `publish.PublishEach`。库不再提供
+  跨本表所有 route 的一次性排空入口。
+
 ## v0.1.0
 
 首个版本。事务性 Outbox：把业务写入与消息投递放进同一个数据库事务，再由后台 Drainer 异步投递。

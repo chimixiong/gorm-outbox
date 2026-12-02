@@ -4,6 +4,43 @@ English | [简体中文](CHANGELOG_zh-CN.md)
 
 Versions follow SemVer. During 0.x, minor releases may change the API; check this file before upgrading.
 
+## v0.2.0
+
+Compatibility release for 0.x users: one public API removal, `tracestate` propagation, and corrected
+documentation. See the removal note for the migration path.
+
+### Added
+
+- `otelprop` now propagates `tracestate` in addition to `traceparent`: `WithTrace` writes both headers
+  and `ContextWithHeaders` restores both.
+
+### Changed
+
+- CI tests against MySQL 8.0 and 8.4 and now also runs `golangci-lint` and `govulncheck`.
+
+### Fixed
+
+- `httppublisher` no longer emits duplicate `Content-Type` or `outbox-id` headers, and `kafkapublisher`
+  no longer emits a duplicate `outbox-id`: the adapters own those keys and skip them in message headers.
+- `handlerpublisher.New` copies the handler map, so mutating the caller's map afterwards cannot race.
+- Writeback errors in the Drainer carry the `outbox: ` prefix.
+
+### Docs
+
+- Route matching follows the column collation: case variants may be the same route, and trailing spaces
+  depend on `PAD_ATTRIBUTE`.
+- `Message.ID` is only guaranteed to increase on a single-table auto-increment sequence.
+- The public entry points document that `ctx` must not be nil.
+
+### Removed
+
+- `Drainer.RunOnce` and `Drainer.RunOnceRoute`. They ran a single cycle outside the `Run`/`Close`
+  lifecycle and returned the claim count rather than the delivered count, so a script could not tell a
+  fully delivered batch from a fully failed one. Migration: drain through `Run` (it has no
+  single-cycle boundary) and stop it with `Close`; to exercise a `Publisher` on its own, call it
+  directly or through `publish.PublishEach`.
+  The library no longer exposes a one-shot drain that spans every route of a table.
+
 ## v0.1.0
 
 Initial release. Transactional Outbox: business writes and message delivery share one database

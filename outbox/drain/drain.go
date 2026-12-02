@@ -109,7 +109,7 @@ func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publish
 	return d, nil
 }
 
-// Run 阻塞投递，直到 ctx 结束。
+// Run 阻塞投递，直到 ctx 结束。ctx 不能为 nil。
 //
 // 返回值语义：
 //   - 父 ctx 结束，返回 ctx.Err()；
@@ -151,6 +151,8 @@ func (d *Drainer) Run(ctx context.Context) error {
 }
 
 // Close 停止投递并等待在途轮次结束。幂等。
+//
+// ctx 不能为 nil，它只用于给等待设上限。
 //
 // Close 可以先于 Run 调用：此后 Run 会直接返回 context.Canceled，不再启动任何 goroutine。
 // 这消除了“go Run 后立刻 Close，Close 返回 nil 但 Run 仍在跑”的时序竞态。
@@ -197,19 +199,6 @@ func (d *Drainer) Close(ctx context.Context) error {
 	}
 }
 
-// RunOnce 跑一轮并返回领取条数。使用 Config.Route。用于测试，以及手动排空的运维脚本。
-// 它不参与 Close 的等待；建议在 Run 未启动或已停止时调用，避免停机后仍在写库。
-func (d *Drainer) RunOnce(ctx context.Context) (int, error) {
-	return d.RunOnceRoute(ctx, d.cfg.Route)
-}
-
-// RunOnceRoute 跑一轮并返回领取条数，route 覆盖 Config.Route。
-// route 为空表示本表所有 route，用于一次性排空或补投；其余行为与 RunOnce 相同。
-func (d *Drainer) RunOnceRoute(ctx context.Context, route string) (int, error) {
-	n, _, err := d.dispatchOnce(ctx, 0, route)
-	return n, err
-}
-
 // loop 是单个 worker 的主循环：领取、投递、写回，再按本轮结果决定睡多久或立刻再来。
 func (d *Drainer) loop(ctx context.Context, id int) {
 	defer d.wg.Done()
@@ -219,7 +208,7 @@ func (d *Drainer) loop(ctx context.Context, id int) {
 			return
 		}
 
-		n, sent, err := d.dispatchOnce(ctx, id, d.cfg.Route)
+		n, sent, err := d.dispatchOnce(ctx, id)
 		switch {
 		case err != nil && ctx.Err() == nil:
 			d.logStoreError(id, err)

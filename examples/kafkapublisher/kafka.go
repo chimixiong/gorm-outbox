@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/chimixiong/gorm-outbox/outbox/message"
@@ -42,6 +43,10 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 		msg := msgs[i]
 		headers := make([]kgo.RecordHeader, 0, len(msg.Headers)+1)
 		for _, h := range msg.Headers {
+			// outbox-id 由适配器统一写入，业务消息头里的同名键跳过，避免下游拿到两个值。
+			if strings.EqualFold(h.Key, "outbox-id") {
+				continue
+			}
 			headers = append(headers, kgo.RecordHeader{Key: h.Key, Value: []byte(h.Value)})
 		}
 		headers = append(headers, kgo.RecordHeader{

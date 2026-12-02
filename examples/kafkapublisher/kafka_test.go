@@ -58,7 +58,7 @@ func TestPublishAttributionAndHeaders(t *testing.T) {
 	fake := &fakeProducer{errs: map[string]error{"bad": brokerErr}}
 	p := &Publisher{client: fake}
 	msgs := []*message.Message{
-		{ID: 11, Route: "ok", Payload: []byte("a"), Headers: []message.Header{{Key: "k", Value: "v"}}},
+		{ID: 11, Route: "ok", Payload: []byte("a"), Headers: []message.Header{{Key: "k", Value: "v"}, {Key: "outbox-id", Value: "999"}}},
 		{ID: 12, Route: "bad", Payload: []byte("b")},
 	}
 
@@ -90,11 +90,14 @@ func TestPublishAttributionAndHeaders(t *testing.T) {
 			t.Errorf("record[%d] = topic %q payload %q", i, rec.Topic, rec.Value)
 		}
 		headers := map[string]string{}
+		counts := map[string]int{}
 		for _, h := range rec.Headers {
 			headers[h.Key] = string(h.Value)
+			counts[h.Key]++
 		}
-		if headers["outbox-id"] != want.id {
-			t.Errorf("record[%d] outbox-id = %q, want %q", i, headers["outbox-id"], want.id)
+		if headers["outbox-id"] != want.id || counts["outbox-id"] != 1 {
+			t.Errorf("record[%d] outbox-id = %q (count %d), want 1 个 %q",
+				i, headers["outbox-id"], counts["outbox-id"], want.id)
 		}
 		if i == 0 && headers["k"] != "v" {
 			t.Errorf("record[0] 丢失原始消息头: %v", headers)

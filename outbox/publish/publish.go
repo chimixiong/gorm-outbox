@@ -22,8 +22,10 @@ import (
 //  3. 永久失败必须用 Permanent(err) 包装：Drainer 据此跳过重试直接进死信。
 //  4. 应当在内部利用批量能力，但必须等到结果才知道成败。
 //  5. 实现方不得 panic，包括自己起的 goroutine。
-//  6. 应当响应 ctx 截止：Drainer 用 context.WithTimeout(ctx, PublishTimeout) 控制单批耗时。
-//     PublishTimeout 只是尽力而为，防重复靠租约和 attempts 栅栏。
+//  6. 必须响应 ctx 截止，并在 PublishTimeout 内返回：Drainer 用
+//     context.WithTimeout(ctx, PublishTimeout) 控制单批耗时，但无法打断不返回的调用。
+//     超过截止仍不返回会占死该 worker，Close 也只能等到调用方 ctx 到期。
+//     超时不是防重复手段，防重复靠租约和 attempts 栅栏。
 //  7. 应当把 Message.ID 透传给下游（header / 消息属性 / 请求头）。
 type Publisher interface {
 	Publish(ctx context.Context, msgs []*message.Message) []error
@@ -37,7 +39,7 @@ func (f PublishFunc) Publish(ctx context.Context, msgs []*message.Message) []err
 	return f(ctx, msgs)
 }
 
-// PublishEach 把 msgs 逐条交给 fn，收集逐条结果。
+// PublishEach 把 msgs 逐条交给 fn，收集逐条结果。ctx 不能为 nil。
 //
 // 它保证返回切片与 msgs 等长且下标对应，并把 panic 转成该条的错误。
 // 每条调用前检查 ctx：ctx 已结束就不再调用 fn，剩余项统一记为 ctx.Err()

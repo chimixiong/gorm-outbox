@@ -3,6 +3,7 @@ package drain
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,8 @@ type fakeStore struct {
 	deleted      []int64
 	retries      []fakeRetry
 	dead         []fakeDead
+	deleteCalls  int
+	retryCalls   int
 	deadErr      error
 	deleteErr    error
 	retryErr     error
@@ -57,6 +60,13 @@ func (f *fakeStore) claimCount() int {
 	return f.claims
 }
 
+// lastClaimQuery 在锁内返回最近一次 Claim 的查询参数，供并发测试读取。
+func (f *fakeStore) lastClaimQuery() *obstore.ClaimQuery {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastClaim
+}
+
 func (f *fakeStore) Claim(_ context.Context, _ *gorm.DB, q *obstore.ClaimQuery) ([]*message.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -73,6 +83,7 @@ func (f *fakeStore) Claim(_ context.Context, _ *gorm.DB, q *obstore.ClaimQuery) 
 func (f *fakeStore) Delete(ctx context.Context, _ *gorm.DB, ids []int64) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deleteCalls++
 	f.deleteCtxErr = ctx.Err()
 	if f.deleteErr != nil {
 		return 0, errors.New("delete failed")
@@ -84,6 +95,7 @@ func (f *fakeStore) Delete(ctx context.Context, _ *gorm.DB, ids []int64) (int64,
 func (f *fakeStore) RetryLater(_ context.Context, _ *gorm.DB, attempts int32, id int64, delay time.Duration, cause error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.retryCalls++
 	if f.retryErr != nil || (f.retryErrID != 0 && id == f.retryErrID) {
 		return errors.New("retry failed")
 	}
@@ -122,6 +134,13 @@ func drainerCfg(table string) *Config {
 	}
 }
 
+// dispatchForTest 在测试里同步跑一轮投递，返回领取条数。
+func dispatchForTest(t *testing.T, d *Drainer) (int, error) {
+	t.Helper()
+	n, _, err := d.dispatchOnce(context.Background(), 0)
+	return n, err
+}
+
 // setupTable 按测试名建一张独立 outbox 表，测试结束后删除。
 func setupTable(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
@@ -148,14 +167,14 @@ func setupTable(t *testing.T) (*gorm.DB, string) {
 // insertMessages 插入测试行，并把接近当前时间的 scheduled_at 设为已到期。
 func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...obstore.Model) []int64 {
 	t.Helper()
-	var dbNow time.Time
-	if err := db.Raw("SELECT NOW(3)").Scan(&dbNow).Error; err != nil {
+	var dbTime time.Time
+	if err := db.Raw("SELECT NOW(3)").Scan(&dbTime).Error; err != nil {
 		t.Fatalf("读取数据库时间: %v", err)
 	}
 	appNow := time.Now()
 	for i := range rows {
 		if rows[i].ScheduledAt.IsZero() || absDuration(rows[i].ScheduledAt.Sub(appNow)) < 5*time.Second {
-			rows[i].ScheduledAt = dbNow.Add(-time.Second)
+			rows[i].ScheduledAt = dbTime.Add(-time.Second)
 		}
 	}
 	if err := db.Table(table).Create(&rows).Error; err != nil {
@@ -166,6 +185,16 @@ func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...obstore.Mod
 		ids[i] = rows[i].ID
 	}
 	return ids
+}
+
+// dbNow 读取数据库时钟，用于断言数据库写入的时间列，避免与容器时钟漂移耦合。
+func dbNow(t *testing.T, db *gorm.DB) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := db.Raw("SELECT NOW(3)").Scan(&now).Error; err != nil {
+		t.Fatalf("读取数据库时间: %v", err)
+	}
+	return now
 }
 
 // absDuration 返回时长绝对值。
@@ -210,13 +239,28 @@ func (drainerDialector) BindVarTo(clause.Writer, *gorm.Statement, any)  {}
 func (drainerDialector) QuoteTo(clause.Writer, string)                  {}
 func (drainerDialector) Explain(sql string, vars ...any) string         { return sql }
 
-// recordingLogger 记录日志调用，用于断言日志级别与消息。
-type recordingLogger struct{ calls []string }
+// recordingLogger 记录日志调用，用于断言日志级别、消息与参数。
+type recordingLogger struct {
+	calls    []string
+	detailed []string
+}
 
-func (d *recordingLogger) Debug(msg string, args ...any) { d.calls = append(d.calls, "debug:"+msg) }
-func (d *recordingLogger) Info(msg string, args ...any)  { d.calls = append(d.calls, "info:"+msg) }
-func (d *recordingLogger) Warn(msg string, args ...any)  { d.calls = append(d.calls, "warn:"+msg) }
-func (d *recordingLogger) Error(msg string, args ...any) { d.calls = append(d.calls, "error:"+msg) }
+func (d *recordingLogger) record(level, msg string, args ...any) {
+	d.calls = append(d.calls, level+":"+msg)
+	var b strings.Builder
+	b.WriteString(level)
+	b.WriteString(":")
+	b.WriteString(msg)
+	for _, a := range args {
+		fmt.Fprintf(&b, " %+v", a)
+	}
+	d.detailed = append(d.detailed, b.String())
+}
+
+func (d *recordingLogger) Debug(msg string, args ...any) { d.record("debug", msg, args...) }
+func (d *recordingLogger) Info(msg string, args ...any)  { d.record("info", msg, args...) }
+func (d *recordingLogger) Warn(msg string, args ...any)  { d.record("warn", msg, args...) }
+func (d *recordingLogger) Error(msg string, args ...any) { d.record("error", msg, args...) }
 
 // drainerTestDB 返回带 mysql 方言名的空连接，用于构造期校验测试。
 func drainerTestDB() *gorm.DB {
@@ -274,9 +318,9 @@ func TestDrainerAllSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := d.RunOnce(context.Background())
+	n, err := dispatchForTest(t, d)
 	if err != nil || n != 2 {
-		t.Fatalf("RunOnce = %d, %v", n, err)
+		t.Fatalf("dispatch = %d, %v", n, err)
 	}
 	if sent != 2 {
 		t.Fatalf("sent=%d", sent)
@@ -297,7 +341,7 @@ func TestDrainerWritebackDetachedFromCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := d.dispatchOnce(ctx, 0, "r"); err != nil {
+	if _, _, err := d.dispatchOnce(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 	if store.deleteCtxErr != nil {
@@ -325,7 +369,7 @@ func TestDrainerPartialFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RunOnce(context.Background()); err != nil {
+	if _, err := dispatchForTest(t, d); err != nil {
 		t.Fatal(err)
 	}
 	if c := countRows(t, db, table, "id = ?", ids[0]); c != 0 {
@@ -337,7 +381,7 @@ func TestDrainerPartialFailure(t *testing.T) {
 	if err := db.Table(table).Select("attempts, scheduled_at, last_error").Where("id = ?", ids[1]).Row().Scan(&attempts, &scheduled, &lastErr); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 1 || !scheduled.After(time.Now()) || lastErr == nil || *lastErr == "" {
+	if attempts != 1 || !scheduled.After(dbNow(t, db)) || lastErr == nil || *lastErr == "" {
 		t.Fatalf("失败行 attempts=%d scheduled=%v lastErr=%v", attempts, scheduled, lastErr)
 	}
 }
@@ -364,7 +408,7 @@ func TestDrainerPermanentAndMaxAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RunOnce(context.Background()); err != nil {
+	if _, err := dispatchForTest(t, d); err != nil {
 		t.Fatal(err)
 	}
 	if c := countRows(t, db, table, "dead_at IS NOT NULL"); c != 2 {
@@ -392,7 +436,7 @@ func TestDrainerPublishTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err := d.RunOnce(context.Background()); err != nil {
+	if _, err := dispatchForTest(t, d); err != nil {
 		t.Fatal(err)
 	}
 	if time.Since(start) > time.Second {
@@ -488,7 +532,7 @@ func TestDrainerDeadLetterStoreFailureNoAlert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RunOnce(context.Background()); err != nil {
+	if _, err := dispatchForTest(t, d); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.dead) != 0 {
@@ -515,73 +559,75 @@ func TestDrainerRunTwice(t *testing.T) {
 	}
 }
 
-// TestFakeStoreRunOnceEmpty 验证 RunOnce 无消息时返回 0。
-func TestFakeStoreRunOnceEmpty(t *testing.T) {
+// TestDispatchOnceEmpty 验证没有到期消息时本轮领取条数为 0。
+func TestDispatchOnceEmpty(t *testing.T) {
 	store := &fakeStore{}
 	d, err := newDrainer(drainerCfg("orders_outbox"), nil, store, publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := d.RunOnce(context.Background())
+	n, err := dispatchForTest(t, d)
 	if err != nil || n != 0 {
-		t.Fatalf("RunOnce = %d, %v", n, err)
+		t.Fatalf("dispatch = %d, %v", n, err)
 	}
 }
 
-// TestRunOnceUsesConfigRoute 验证 RunOnce 使用 Config.Route。
-func TestRunOnceUsesConfigRoute(t *testing.T) {
+// TestRunUsesConfigRoute 验证 Run 的 Claim 固定使用 Config.Route，不存在跨 route 领取。
+func TestRunUsesConfigRoute(t *testing.T) {
 	store := &fakeStore{}
 	d, err := newDrainer(drainerCfg("orders_outbox"), nil, store, publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RunOnce(context.Background()); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := d.Close(context.Background()); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		<-done
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for store.lastClaimQuery() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("Run 未发起 Claim")
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if store.lastClaim == nil || store.lastClaim.Route != "r" {
-		t.Fatalf("Claim route = %+v, want r", store.lastClaim)
+	if q := store.lastClaimQuery(); q.Route != "r" {
+		t.Fatalf("Claim route = %q, want r", q.Route)
 	}
 }
 
-// TestRunOnceRouteUsesOverride 验证 RunOnceRoute 会把 route 覆盖值传给 Claim，空值表示所有 route。
-func TestRunOnceRouteUsesOverride(t *testing.T) {
-	store := &fakeStore{}
-	d, err := newDrainer(drainerCfg("orders_outbox"), nil, store, publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.RunOnceRoute(context.Background(), ""); err != nil {
-		t.Fatal(err)
-	}
-	if store.lastClaim == nil || store.lastClaim.Route != "" {
-		t.Fatalf("Claim route = %+v, want empty", store.lastClaim)
-	}
-	if _, err := d.RunOnceRoute(context.Background(), "other"); err != nil {
-		t.Fatal(err)
-	}
-	if store.lastClaim == nil || store.lastClaim.Route != "other" {
-		t.Fatalf("Claim route = %+v, want other", store.lastClaim)
-	}
-}
-
-// TestDrainerDeleteAndRetryStoreErrors 验证写回删除和退避失败时只记错误日志，不中断本轮。
+// TestDrainerDeleteAndRetryStoreErrors 验证写回删除和退避失败时记错误日志、不中断本轮，且动作确实被执行。
 func TestDrainerDeleteAndRetryStoreErrors(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(*fakeStore)
-		pub   publish.Publisher
+		name       string
+		setup      func(*fakeStore)
+		pub        publish.Publisher
+		wantLog    string
+		wantDelete int
+		wantRetry  int
 	}{
 		{
-			name:  "delete error",
-			setup: func(f *fakeStore) { f.deleteErr = errors.New("delete failed") },
-			pub:   publish.PublishFunc(func(context.Context, []*message.Message) []error { return []error{nil} }),
+			name:       "delete error",
+			setup:      func(f *fakeStore) { f.deleteErr = errors.New("delete failed") },
+			pub:        publish.PublishFunc(func(context.Context, []*message.Message) []error { return []error{nil} }),
+			wantLog:    "outbox: 删除已投递消息失败",
+			wantDelete: 1,
 		},
 		{
-			name:  "retry error",
-			setup: func(f *fakeStore) { f.retryErr = errors.New("retry failed") },
-			pub: publish.PublishFunc(func(context.Context, []*message.Message) []error {
-				return []error{errors.New("publish failed")}
-			}),
+			name:      "retry error",
+			setup:     func(f *fakeStore) { f.retryErr = errors.New("retry failed") },
+			pub:       publish.PublishFunc(func(context.Context, []*message.Message) []error { return []error{errors.New("publish failed")} }),
+			wantLog:   "outbox: 写回重试时间失败",
+			wantRetry: 1,
 		},
 	}
 	for _, tc := range cases {
@@ -592,9 +638,21 @@ func TestDrainerDeleteAndRetryStoreErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.RunOnce(context.Background()); err != nil {
+			logger := &recordingLogger{}
+			d.logger = logger
+			if _, err := dispatchForTest(t, d); err != nil {
 				t.Fatal(err)
 			}
+			if store.deleteCalls != tc.wantDelete || store.retryCalls != tc.wantRetry {
+				t.Fatalf("deleteCalls=%d retryCalls=%d, want %d/%d",
+					store.deleteCalls, store.retryCalls, tc.wantDelete, tc.wantRetry)
+			}
+			for _, call := range logger.detailed {
+				if strings.Contains(call, tc.wantLog) {
+					return
+				}
+			}
+			t.Fatalf("日志 %v 中缺少 %q", logger.detailed, tc.wantLog)
 		})
 	}
 }
@@ -626,7 +684,7 @@ func TestDrainerPublisherContractViolations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.RunOnce(context.Background()); err != nil {
+			if _, err := dispatchForTest(t, d); err != nil {
 				t.Fatal(err)
 			}
 			if len(store.deleted) != 0 {
@@ -701,8 +759,8 @@ func TestDrainerPublisherContractFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n, err := d.RunOnce(context.Background()); err != nil || n != 1 {
-				t.Fatalf("RunOnce = %d, %v", n, err)
+			if n, err := dispatchForTest(t, d); err != nil || n != 1 {
+				t.Fatalf("dispatch = %d, %v", n, err)
 			}
 			if c := countRows(t, db, table, "id = ?", ids[0]); c != 1 {
 				t.Fatalf("失败消息不应删除，行数 = %d", c)
@@ -715,7 +773,7 @@ func TestDrainerPublisherContractFailures(t *testing.T) {
 				Where("id = ?", ids[0]).Row().Scan(&attempts, &scheduled, &lastErr, &locked); err != nil {
 				t.Fatal(err)
 			}
-			if attempts != 1 || !scheduled.After(time.Now()) || locked != nil || lastErr == nil || *lastErr == "" {
+			if attempts != 1 || !scheduled.After(dbNow(t, db)) || locked != nil || lastErr == nil || *lastErr == "" {
 				t.Fatalf("attempts=%d scheduled=%v locked=%v lastErr=%v", attempts, scheduled, locked, lastErr)
 			}
 		})
@@ -735,7 +793,7 @@ func TestDrainerPerMessageCauses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RunOnce(context.Background()); err != nil {
+	if _, err := dispatchForTest(t, d); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.retries) != 2 {
@@ -763,7 +821,7 @@ func TestDrainerSingleRowFailuresAreIsolated(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.RunOnce(context.Background()); err != nil {
+		if _, err := dispatchForTest(t, d); err != nil {
 			t.Fatal(err)
 		}
 		if len(store.retries) != 1 || store.retries[0].ids[0] != 2 {
@@ -785,7 +843,7 @@ func TestDrainerSingleRowFailuresAreIsolated(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.RunOnce(context.Background()); err != nil {
+		if _, err := dispatchForTest(t, d); err != nil {
 			t.Fatal(err)
 		}
 		if len(store.dead) != 1 || store.dead[0].ids[0] != 2 {

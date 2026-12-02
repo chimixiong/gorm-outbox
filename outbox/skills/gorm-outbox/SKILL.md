@@ -34,7 +34,7 @@ description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixio
 | --- | --- |
 | 投递 | at-least-once。重复是正常输入，消费端必须按 `Message.ID` 幂等 |
 | 顺序 | 完全无序，单实例、`Workers=1` 也一样 |
-| 去重 | 库不做；`Message.ID` 在单表内递增，可用于去重/重组 |
+| 去重 | 库不做；`Message.ID` 单表自增，通常递增，跨主切换或手工修复后不保证严格单调，可用于去重/重组 |
 | 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
 | 成功 | 立即删行，表大小只反映当前积压 |
 | 失败 | 指数退避 + equal jitter；`publish.Permanent(err)` 或达到 `MaxAttempts` 进死信 |
@@ -161,7 +161,7 @@ func main() {
 | 任务 | 文件 |
 | --- | --- |
 | Writer、表结构、事务内写入、Requeue、消息字段 | [references/write-side.md](references/write-side.md) |
-| Drainer 配置、Run/Close/RunOnce/RunOnceRoute、路由部署、租约与退避、日志 | [references/delivery-side.md](references/delivery-side.md) |
+| Drainer 配置、Run/Close、路由部署、租约与退避、日志 | [references/delivery-side.md](references/delivery-side.md) |
 | 实现 HTTP / Kafka / handler / 任意下游的 Publisher，错误分类与批量归因 | [references/publishers.md](references/publishers.md) |
 | 建表迁移、积压告警、死信重放、事故排查、DSN 时区、容量与调优 | 同级 skill `../gorm-outbox-ops/SKILL.md` |
 

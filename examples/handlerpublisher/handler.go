@@ -25,8 +25,13 @@ type Publisher struct {
 }
 
 // New 用 route 与 handler 的映射构造 Publisher；没注册的 route 按永久失败处理。
+// 构造时拷贝一份，之后调用方再修改原 map 不会影响 Publisher，也不产生数据竞争。
 func New(handlers map[string]Handler) *Publisher {
-	return &Publisher{handlers: handlers}
+	cp := make(map[string]Handler, len(handlers))
+	for route, h := range handlers {
+		cp[route] = h
+	}
+	return &Publisher{handlers: cp}
 }
 
 // Publish 实现 publish.Publisher。

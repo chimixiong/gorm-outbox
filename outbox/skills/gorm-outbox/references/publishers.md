@@ -19,7 +19,10 @@ type Publisher interface {
 3. 永久失败必须用 `publish.Permanent(err)` 包装，Drainer 会跳过重试直接进死信。
 4. 应该利用下游的批量能力，但必须等到结果才知道成败，不能"发出去就返回 nil"。
 5. 不得 panic（包括自己起的 goroutine）。Drainer 会兜底，但归因和日志会失真。
-6. 响应 `ctx` 截止：Drainer 用 `context.WithTimeout(ctx, PublishTimeout)` 控制单批耗时。
+6. 必须响应 `ctx` 截止，并在 `PublishTimeout` 内返回：Drainer 用
+   `context.WithTimeout(ctx, PublishTimeout)` 控制单批耗时，但 Go 无法打断不返回的调用。
+   超过截止仍不返回会占死该 worker，`Close` 也只能等到调用方 ctx 到期。超时不是防重复手段，
+   防重复靠租约与 `attempts` 栅栏。
 7. 把 `Message.ID` 透传给下游（消息属性、header、请求头），消费端靠它幂等/去重。
 
 ## 最简实现：逐条
@@ -55,6 +58,9 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 		idx := i // 捕获循环变量，避免闭包错位
 		headers := make([]kgo.RecordHeader, 0, len(m.Headers)+1)
 		for _, h := range m.Headers {
+			if strings.EqualFold(h.Key, "outbox-id") {
+				continue // 保留键由适配器写入，跳过同名消息头
+			}
 			headers = append(headers, kgo.RecordHeader{Key: h.Key, Value: []byte(h.Value)})
 		}
 		headers = append(headers, kgo.RecordHeader{
@@ -105,6 +111,9 @@ func (p *Publisher) publishOne(ctx context.Context, m *message.Message) error {
 	req.Header.Set("outbox-id", strconv.FormatInt(m.ID, 10))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	for _, h := range m.Headers {
+		if strings.EqualFold(h.Key, "outbox-id") || strings.EqualFold(h.Key, "Content-Type") {
+			continue // 保留键由适配器写入，跳过同名消息头
+		}
 		req.Header.Add(h.Key, h.Value)
 	}
 
@@ -173,6 +182,8 @@ Handler panic 会被兜底成可重试错误；确定性失败（坏 payload、�
 - 至少透传 `Message.ID`。Kafka 用 `outbox-id` header，HTTP 用同名请求头，SDK 用消息属性。
   消费端以它做幂等键。
 - `Message.Headers` 是字符串键值对，直接映射到下游 header/属性。
+- `outbox-id`（以及 HTTP 的 `Content-Type`）是适配器保留键：映射消息头前先跳过同名键，再写规范值，
+  避免下游收到重复头或被业务值覆盖。
 - OpenTelemetry：写侧 `message.NewMessage(payload, message.WithRoute(...), otelprop.WithTrace(ctx))`；
   投递侧在 Publisher 内 `ctx := otelprop.Each(ctx, m)` 恢复父 span，再创建子 span。
   没有有效 span 时 `WithTrace` 不写任何头。
@@ -195,6 +206,6 @@ Handler panic 会被兜底成可重试错误；确定性失败（坏 payload、�
 
 - 表驱动覆盖：成功、可重试错误、`Permanent` 错误、上下文取消、返回长度异常、panic。
 - 断言返回切片长度等于输入、下标对应、`publish.IsPermanent` 分类正确。
-- 消息头允许重复 key；HTTP 适配器用 `Header.Add` 保留重复，Kafka 头也保留重复。
-- 想连 Drainer 一起验证，用 `drain.Config{Table: ..., Route: ...}` + `d.RunOnce(ctx)` 或 `d.RunOnceRoute(ctx, "")` 跑一轮，
-  再直接查表断言 `attempts` / `scheduled_at` / `dead_at`（运维查询见 ops skill）。
+- 消息头里的非保留键允许重复：HTTP 适配器对它们用 `Header.Add` 保留重复，Kafka 头也保留重复；
+  保留键（`outbox-id`、HTTP 的 `Content-Type`）由适配器统一写入。
+- 想连 Drainer 一起验证：`NewDrainer` 后起 `Run`，轮询表直到出现预期状态或超时，再 `Close`，然后直接查表断言 `attempts` / `scheduled_at` / `dead_at`（运维查询见 ops skill）。

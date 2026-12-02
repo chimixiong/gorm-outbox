@@ -48,7 +48,7 @@ func NewWriter(cfg *Config) (*Writer, error) {
 	return w, nil
 }
 
-// Migrate 创建本表或补齐缺失结构，可重复执行。
+// Migrate 创建本表或补齐缺失结构，可重复执行。ctx 不能为 nil。
 //
 // 调用 GORM AutoMigrate：不只补缺失列，也会按 Model 校正已有列的类型与长度，
 // 大表上可能触发 ALTER TABLE 的锁或重建；升级前先在预发验证。
@@ -60,6 +60,7 @@ func (w *Writer) Migrate(ctx context.Context, db *gorm.DB) error {
 }
 
 // Requeue 把死信放回待投递：清 dead_at、attempts 与 last_error，scheduled_at 回到当前时间。
+// ctx 不能为 nil。
 //
 // 只对 locked_until IS NULL 的死信行生效；带租约的死信说明仍有在途处理，会被拒绝。
 // 返回实际重放的行数。payload 本身非法时不要重放，应由业务侧重写一条新消息。
@@ -67,7 +68,7 @@ func (w *Writer) Requeue(ctx context.Context, db *gorm.DB, ids ...int64) (int64,
 	return w.st.Requeue(ctx, db, ids)
 }
 
-// Insert 在 tx 里插入一条或多条消息。
+// Insert 在 tx 里插入一条或多条消息。ctx 不能为 nil。
 //
 // tx 必须是进行中的事务句柄：nil 会被拒绝（空批次也一样），但库不检查它是否真在事务里；传普通 db
 // 不报错，只会写出幽灵消息，原子性由调用方保证。scheduled_at 由列默认值

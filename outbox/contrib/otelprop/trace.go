@@ -1,4 +1,4 @@
-// Package otelprop 把 OpenTelemetry 的 trace 上下文跨 outbox 传播。
+// Package otelprop 把 OpenTelemetry 的 trace 上下文（traceparent 与 tracestate）跨 outbox 传播。
 //
 // 核心包不依赖 otel；只有使用本子包的服务需要引入 otel。
 package otelprop
@@ -13,7 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// WithTrace 把当前 span 的 traceparent 写进消息头。没有有效 span 时不写任何头。
+// WithTrace 把当前 span 的 traceparent 与 tracestate（非空时）写进消息头。没有有效 span 时不写任何头。
 func WithTrace(ctx context.Context) message.MessageOption {
 	if ctx == nil {
 		return func(*message.Message) {}
@@ -27,24 +27,47 @@ func WithTrace(ctx context.Context) message.MessageOption {
 		flags = "01"
 	}
 	tp := fmt.Sprintf("00-%s-%s-%s", sc.TraceID().String(), sc.SpanID().String(), flags)
-	return message.WithHeader("traceparent", tp)
+	ts := sc.TraceState().String()
+	if ts == "" {
+		return message.WithHeader("traceparent", tp)
+	}
+	return func(m *message.Message) {
+		message.WithHeader("traceparent", tp)(m)
+		message.WithHeader("tracestate", ts)(m)
+	}
 }
 
-// ContextWithHeaders 用消息头恢复父上下文。ctx 为 nil 时使用 context.Background。
+// ContextWithHeaders 用消息头恢复父上下文，支持 traceparent 与 tracestate；ctx 为 nil 时使用 context.Background。
+// 多个 traceparent 时取第一个能解析的；tracestate 非法时忽略，不影响 traceparent。
 func ContextWithHeaders(ctx context.Context, headers []message.Header) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var (
+		sc     trace.SpanContext
+		have   bool
+		ts     trace.TraceState
+		haveTS bool
+	)
 	for _, h := range headers {
-		if !strings.EqualFold(h.Key, "traceparent") {
-			continue
-		}
-		sc, ok := parseTraceparent(h.Value)
-		if ok {
-			return trace.ContextWithSpanContext(ctx, sc)
+		switch {
+		case !have && strings.EqualFold(h.Key, "traceparent"):
+			if parsed, ok := parseTraceparent(h.Value); ok {
+				sc, have = parsed, true
+			}
+		case !haveTS && strings.EqualFold(h.Key, "tracestate"):
+			if parsed, err := trace.ParseTraceState(h.Value); err == nil {
+				ts, haveTS = parsed, true
+			}
 		}
 	}
-	return ctx
+	if !have {
+		return ctx
+	}
+	if haveTS {
+		sc = sc.WithTraceState(ts)
+	}
+	return trace.ContextWithSpanContext(ctx, sc)
 }
 
 // Each 用一条消息的 headers 派生 ctx，可直接在 Publisher 内部使用。msg 为 nil 时返回原 ctx。

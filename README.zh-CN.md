@@ -27,7 +27,7 @@ go get github.com/chimixiong/gorm-outbox
 | --- | --- |
 | 投递语义 | **at-least-once**；重复投递是正常输入，消费端必须幂等 |
 | 顺序 | **不保证任何顺序**，包括单实例、`Workers=1` |
-| 去重 | 组件不做；提供 `Message.ID`（表内单调递增） |
+| 去重 | 组件不做；提供 `Message.ID`（单表自增，通常递增；跨主切换或手工修复后不保证严格单调） |
 | 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
 | 成功 | 行立即删除；表规模只与当前积压相关 |
 | 失败 | 指数退避加 equal jitter；`Permanent(err)` 立即死信；Claim 总次数（含首次投递）达 `MaxAttempts` 死信 |
@@ -40,13 +40,13 @@ go get github.com/chimixiong/gorm-outbox
 
 ```mermaid
 flowchart TD
-  subgraph WRITE [写入方（业务服务）]
+  subgraph WRITE["写入方（业务服务）"]
     BIZ["业务写入"] --> TX["同一个数据库事务"]
     INSERT["Writer.Insert()<br/>INSERT outbox 行"] --> TX
     TX -->|commit| OK["事务提交"]
   end
 
-  subgraph DRAIN [投递方（Drainer）]
+  subgraph DRAIN["投递方（Drainer）"]
     WAIT["按 IdleInterval 轮询"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>打租约 + attempts+1"]
     CLAIM --> PUB["Publisher.Publish(ctx, batch)<br/>事务外，逐条回执"]
     PUB --> RESULT{"每条结果"}
@@ -167,7 +167,7 @@ _ = d.Close(closeCtx)
 | 字段 | 语义 |
 | --- | --- |
 | `id` | 自增；消费端可用于乱序重组 |
-| `route` | 目的地，组件透明；一个 Drainer 只匹配一个值 |
+| `route` | 目的地，组件透明；一个 Drainer 只匹配一个值（按列 collation 比较） |
 | `payload` / `headers` | 消息体 / 消息头（JSON） |
 | `attempts` | 领取次数（崩溃也计数）；退避与死信依据 |
 | `scheduled_at` | 下次可投时间；首投由数据库默认当前时间，未来仅表示退避中 |
@@ -183,13 +183,17 @@ _ = d.Close(closeCtx)
 
 表名规则：必须以 `_outbox` 结尾，`^[a-z][a-z0-9_]{0,63}$`，最长 64 字符。`NewWriter` 与 `NewDrainer` 在构造时校验；`Migrate` 与 `Requeue` 使用已绑定的表，不再接收表名。
 
+`route` 按列的 collation 比较，通常继承数据库默认值（MySQL 8 上是 `utf8mb4_0900_ai_ci`；手工建表时用
+`SHOW FULL COLUMNS` 确认实际值）：大小写变体算同一条 route；尾随空格是否忽略取决于 collation 的
+`PAD_ATTRIBUTE`（`NO PAD` 下空格敏感）。写侧不做规范化，同一业务流请只用一种拼写。
+
 ## API 速查
 
 | 角色 | 符号 |
 | --- | --- |
 | 建表 | `Writer.Migrate(ctx, db)` |
 | 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader`、`Insert` |
-| 投递 | `drain.NewDrainer`、`Run`/`Close`/`RunOnce`/`RunOnceRoute` |
+| 投递 | `drain.NewDrainer`、`Run`/`Close` |
 | 运维 | `Writer.Requeue` 重放死信 |
 | 适配 | `publish.Publisher`、`PublishFunc`、`PublishEach`、`Permanent`/`IsPermanent` |
 | 日志 | `log.Logger`、`log.SetLogger` |
@@ -228,7 +232,7 @@ _ = d.Close(closeCtx)
 | `Insert` 传入另一数据库实例的事务 | 没有跨库原子性，消息可能独立提交 | 不能；同库原子性由调用方保证 |
 | 事务提交之后才 `Insert` | 回到双写，写库成功、outbox 失败即丢失 | 不能，只能靠代码评审 |
 | `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比 Writer/Drainer 启动日志（都会打印 `table`） |
-| `Message.Route` 不等于 `Config.Route` | 永远不投 | 不能，靠启动日志与 `SELECT DISTINCT route` |
+| `Message.Route` 不等于 `Config.Route` | 永远不投；但按列 collation 比较相等时例外（`_ci` collation 下大小写变体） | 不能，靠启动日志与 `SELECT DISTINCT route` |
 | 把大文件塞进 payload | 表膨胀、下游永久失败 | 能，写侧拒绝 |
 | 用 `Claim` 做巡检 | 打租约并烧 `attempts`，干扰投递 | 不能，改用运维 SQL |
 | 用手写 SQL 清空 outbox 来回滚 | 丢掉未投递消息 | 不能，停掉 Drainer 即可 |
@@ -238,6 +242,8 @@ _ = d.Close(closeCtx)
 ### 告警看什么
 
 告警只看 `due_age_seconds`（最早未锁定到期行的等待时长，即下面的查询），`pending_due` 作辅助。**不要用总行数或最早创建时间告警**：它们包含退避中的未来行，会让告警长期虚高。
+
+不要只看 `locked`：租约在 `Lease` 后过期，`locked` 会回落到 0，但那一批消息仍未投递。真正的信号是进程存活时 `due_age_seconds` 持续上升、`attempts` 停止增长：worker 卡在 `Publish` 里，Go 无法强杀该 goroutine，按适配器事故处理（超时、阻塞的 SDK 调用）。
 
 ### 跨表巡检
 
@@ -310,7 +316,8 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 - `Migrate` 不提供迁移锁，也不是纯增量：`AutoMigrate` 会按 Model 校正已有列类型与长度，必须单点执行，并在大表上评估 `ALTER TABLE` 影响
 - 一个 Drainer 只认一条 route：每个 route 值起一个 Drainer；同一 `(表, route)` 可以起多个实例，靠 `FOR UPDATE SKIP LOCKED` 与租约协作。
 - 成功即删：没有投递历史
-- `PublishTimeout` 是尽力而为：防重复靠租约加 `attempts` 栅栏
+- `PublishTimeout` 是尽力而为，前提是 Publisher 在截止内返回；防重复靠租约加 `attempts` 栅栏。
+  Publisher 不响应截止会永久占住 worker：Go 无法强杀 goroutine，`Close` 只能等自己的 ctx 到期。
 - `WritebackTimeout` 是停机写回预算；领取窗口覆盖投递加写回，因此 `Validate` 要求 `Lease > PublishTimeout + WritebackTimeout`
 - 死信查询与清理按 `dead_at` 扫描，没有专用索引；清理请小批量执行。
 - 单批最多持有 `BatchSize` 乘 `MaxPayload` 字节；默认约 13 MiB/worker，`BatchSize=1000` 时可达 65 MiB。内存紧张时调小 `BatchSize`/`MaxPayload`，大对象放对象存储

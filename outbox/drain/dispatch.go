@@ -117,7 +117,7 @@ func safePublish(ctx context.Context, p publish.Publisher, msgs []*message.Messa
 		got := p.Publish(ctx, msgs)
 		n := copy(errs, got)
 		for i := n; i < len(msgs); i++ {
-			errs[i] = fmt.Errorf("outbox: publisher 返回 %d 个错误, 期望 %d 个", len(got), len(msgs))
+			errs[i] = fmt.Errorf("outbox: publisher 返回 %d 个错误，期望 %d 个", len(got), len(msgs))
 		}
 	}()
 
@@ -139,12 +139,11 @@ func (d *Drainer) publish(ctx context.Context, msgs []*message.Message) []error 
 	return errs
 }
 
-// dispatchOnce 跑一轮，返回 (领取条数, 投递成功条数)。
+// dispatchOnce 跑一轮，返回领取条数与投递成功条数，领取范围固定为 Config.Route。
 // 两个数分开返回是给 loop 用的：满批且全成功才允许零间隔连跑。
-// route 为空表示本表所有 route。
-func (d *Drainer) dispatchOnce(ctx context.Context, workerID int, route string) (claimed, sent int, err error) {
+func (d *Drainer) dispatchOnce(ctx context.Context, workerID int) (claimed, sent int, err error) {
 	msgs, err := d.st.Claim(ctx, d.db, &store.ClaimQuery{
-		Route: route,
+		Route: d.cfg.Route,
 		Limit: d.cfg.BatchSize,
 		Lease: d.cfg.Lease,
 	})
@@ -189,7 +188,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// Delete 失败：消息已经投递成功，但无法确认哪些行已删除；未删除的行会在租约
 		// 到期后再次被领取，因此可能产生重复投递。本次不重试删除。
 		if n, err := d.st.Delete(ctx, d.db, plan.done); err != nil {
-			d.logStoreError(workerID, fmt.Errorf("删除已投递消息失败, ids: %v, affected: %d: %w", plan.done, n, err))
+			d.logStoreError(workerID, fmt.Errorf("outbox: 删除已投递消息失败，ids: %v，affected: %d: %w", plan.done, n, err))
 		}
 	}
 
@@ -197,7 +196,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// RetryLater 失败：无法确认退避时间是否写入。attempts 已在 Claim 时自增，租约
 		// 仍在；若退避未写入，该条消息要等租约过期后才能再次领取。
 		if err := d.st.RetryLater(ctx, d.db, a.msg.Attempts, a.msg.ID, a.delay, a.err); err != nil {
-			d.logStoreError(workerID, fmt.Errorf("写回重试时间失败, id: %d: %w", a.msg.ID, err))
+			d.logStoreError(workerID, fmt.Errorf("outbox: 写回重试时间失败，id: %d: %w", a.msg.ID, err))
 		}
 	}
 
@@ -206,7 +205,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// 该条消息仍在待投递集合，租约到期后会再次领取并尝试投递，直到成功或写死信成功。
 		n, err := d.st.DeadLetter(ctx, d.db, a.msg.Attempts, a.msg.ID, a.err)
 		if err != nil {
-			d.logStoreError(workerID, fmt.Errorf("标记死信失败, id: %d: %w", a.msg.ID, err))
+			d.logStoreError(workerID, fmt.Errorf("outbox: 标记死信失败，id: %d: %w", a.msg.ID, err))
 			continue
 		}
 		if n == 0 {

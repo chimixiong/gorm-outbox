@@ -113,22 +113,22 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if c.Route == "" {
-		return errors.New("outbox: Config.Route 不能为空（一个 Drainer 只认一个 route；一次性排空请用 RunOnceRoute 并传空 route）")
+		return errors.New("outbox: Config.Route 不能为空（一个 Drainer 只认一个 route）")
 	}
 	if utf8.RuneCountInString(c.Route) > store.ModelLimit.Route {
 		return fmt.Errorf("outbox: Config.Route 超过 %d 字符: %d", store.ModelLimit.Route, utf8.RuneCountInString(c.Route))
 	}
 	if c.StoreLogInterval < 0 {
-		return fmt.Errorf("outbox: Config.StoreLogInterval 不能为负, 实际 %s", c.StoreLogInterval)
+		return fmt.Errorf("outbox: Config.StoreLogInterval 不能为负，实际 %s", c.StoreLogInterval)
 	}
 	if c.PublishLogInterval < 0 {
-		return fmt.Errorf("outbox: Config.PublishLogInterval 不能为负, 实际 %s", c.PublishLogInterval)
+		return fmt.Errorf("outbox: Config.PublishLogInterval 不能为负，实际 %s", c.PublishLogInterval)
 	}
 	if c.Workers < 1 || c.Workers > 100 {
-		return fmt.Errorf("outbox: Config.Workers 必须在 [1, %d], 实际 %d", 100, c.Workers)
+		return fmt.Errorf("outbox: Config.Workers 必须在 [1, %d]，实际 %d", 100, c.Workers)
 	}
 	if c.BatchSize < 1 || c.BatchSize > 1000 {
-		return fmt.Errorf("outbox: Config.BatchSize 必须在 [1, 1000], 实际 %d", c.BatchSize)
+		return fmt.Errorf("outbox: Config.BatchSize 必须在 [1, 1000]，实际 %d", c.BatchSize)
 	}
 	if c.IdleInterval <= 0 {
 		return errors.New("outbox: Config.IdleInterval 必须 > 0")
@@ -140,20 +140,20 @@ func (c *Config) Validate() error {
 		return errors.New("outbox: Config.MinRetryInterval 必须 > 0")
 	}
 	if c.PublishTimeout <= 0 {
-		return fmt.Errorf("outbox: Config.PublishTimeout 必须大于 0, 实际 %s", c.PublishTimeout)
+		return fmt.Errorf("outbox: Config.PublishTimeout 必须大于 0，实际 %s", c.PublishTimeout)
 	}
 	if c.WritebackTimeout <= 0 {
-		return fmt.Errorf("outbox: Config.WritebackTimeout 必须大于 0, 实际 %s", c.WritebackTimeout)
+		return fmt.Errorf("outbox: Config.WritebackTimeout 必须大于 0，实际 %s", c.WritebackTimeout)
 	}
 	if c.Lease <= c.PublishTimeout+c.WritebackTimeout {
 		return fmt.Errorf("outbox: Config.Lease (%s) 必须大于 PublishTimeout + WritebackTimeout (%s)",
 			c.Lease, c.PublishTimeout+c.WritebackTimeout)
 	}
 	if c.MaxAttempts < 1 {
-		return fmt.Errorf("outbox: Config.MaxAttempts 必须 >= 1, 实际 %d", c.MaxAttempts)
+		return fmt.Errorf("outbox: Config.MaxAttempts 必须 >= 1，实际 %d", c.MaxAttempts)
 	}
 	if c.MaxAttempts > 1000 {
-		return fmt.Errorf("outbox: Config.MaxAttempts 必须在 [1, 1000], 实际 %d", c.MaxAttempts)
+		return fmt.Errorf("outbox: Config.MaxAttempts 必须在 [1, 1000]，实际 %d", c.MaxAttempts)
 	}
 	if c.BackoffBase <= 0 {
 		return errors.New("outbox: Config.BackoffBase 必须 > 0")

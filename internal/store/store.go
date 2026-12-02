@@ -53,7 +53,7 @@ func (s *Store) Insert(ctx context.Context, tx *gorm.DB, models []Model) error {
 
 // ClaimQuery 是 Claim 的输入。
 type ClaimQuery struct {
-	// Route 为空表示本表所有 route。只用于一次性排空或补投（公开入口是 Drainer.RunOnceRoute）。
+	// Route 为空表示本表所有 route；Drainer 总是传 Config.Route，不会留空。
 	// Claim 不是只读查询：它会打租约并把 attempts 加 1，绝不能拿来做巡检。
 	Route string
 	// Limit 是单次领取的最大行数，必须大于 0；Drainer 侧使用 Config.BatchSize。
