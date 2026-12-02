@@ -17,9 +17,8 @@ type Config struct {
 	Table string
 }
 
-// Validate 校验表名，不做默认值填充：表名没有安全默认值。
-//
-// 三条规则一次说清：不能为空、必须匹配白名单、必须以 _outbox 结尾（避免与业务表混淆）。
+// Validate 校验表名，不填默认值：表名没有安全默认值。规则为不能为空、匹配白名单、
+// 以 _outbox 结尾（避免与业务表混淆）。
 func (c *Config) Validate() error {
 	if c.Table == "" {
 		return errors.New("outbox: 表名不能为空")

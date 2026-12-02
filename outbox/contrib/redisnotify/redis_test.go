@@ -75,6 +75,7 @@ func (f *fakeRedis) publishedChannels() []string {
 	return append([]string(nil), f.channels...)
 }
 
+// captureLogger 记录 Warn 调用，用于断言失败日志的限流与内容。
 type captureLogger struct {
 	mu    sync.Mutex
 	warns []string
@@ -131,13 +132,16 @@ func TestOptionWiring(t *testing.T) {
 	}
 }
 
-// TestNewOptionDefaults 验证 WithQueueSize / WithWarnLogInterval 传 0 时保持默认值。
+// TestNewOptionDefaults 验证 WithPublishTimeout / WithQueueSize / WithWarnLogInterval 传 0 时保持默认值。
 func TestNewOptionDefaults(t *testing.T) {
-	n, err := New(&fakeRedis{}, WithQueueSize(0), WithWarnLogInterval(0))
+	n, err := New(&fakeRedis{}, WithPublishTimeout(0), WithQueueSize(0), WithWarnLogInterval(0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer n.Close()
+	if n.publishTimeout != 200*time.Millisecond {
+		t.Fatalf("publishTimeout = %s, want 200ms", n.publishTimeout)
+	}
 	if cap(n.queue) != 1024 {
 		t.Fatalf("queue 容量 = %d, want 1024", cap(n.queue))
 	}
@@ -146,8 +150,11 @@ func TestNewOptionDefaults(t *testing.T) {
 	}
 }
 
-// TestNewRejectsNegativeOptions 验证 WithQueueSize / WithWarnLogInterval 传负数时报错。
+// TestNewRejectsNegativeOptions 验证 WithPublishTimeout / WithQueueSize / WithWarnLogInterval 传负数时报错。
 func TestNewRejectsNegativeOptions(t *testing.T) {
+	if _, err := New(&fakeRedis{}, WithPublishTimeout(-time.Second)); err == nil {
+		t.Fatal("WithPublishTimeout(-1s) 应报错")
+	}
 	if _, err := New(&fakeRedis{}, WithQueueSize(-1)); err == nil {
 		t.Fatal("WithQueueSize(-1) 应报错")
 	}
@@ -233,6 +240,30 @@ func TestNotifyQueueFullDropsAndCounts(t *testing.T) {
 	}
 	if got := logger.warningCount(); got != 1 {
 		t.Fatalf("丢弃日志条数 = %d, want 1（每 100 次一条）", got)
+	}
+}
+
+// TestNotifyReachesDispatchLoop 验证 Notify 经队列由 dispatchLoop 发布，不依赖真实 Redis。
+func TestNotifyReachesDispatchLoop(t *testing.T) {
+	client := &fakeRedis{}
+	n, err := New(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	if err := n.Notify(context.Background(), "orders_outbox"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(client.publishedChannels()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("dispatchLoop 未发布唤醒")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := client.publishedChannels()[0]; got != "outbox:wake:orders_outbox" {
+		t.Fatalf("channel = %q", got)
 	}
 }
 

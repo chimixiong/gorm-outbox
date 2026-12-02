@@ -1,6 +1,6 @@
 ---
 name: gorm-outbox
-description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixiong/gorm-outbox）——事务性 Outbox、业务事务内入队、后台 Drainer 投递、Publisher 适配器、唤醒与观测。任务涉及 outbox、事务消息、双写、可靠事件发布、at-least-once、死信，或要读写出 <name>_outbox 表时，先读本 skill，即使没有点名 gorm-outbox。
+description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixiong/gorm-outbox）：事务性 Outbox、业务事务内入队、后台 Drainer 投递、Publisher 适配器、唤醒与观测。任务涉及 outbox、事务消息、双写、可靠事件发布、at-least-once、死信，或要读写出 <name>_outbox 表时，先读本 skill，即使没有点名 gorm-outbox。
 ---
 
 # gorm-outbox 集成
@@ -86,7 +86,7 @@ func main() {
 	}
 
 	// 只能在发布任务、迁移 job 或单实例启动路径执行；AutoMigrate 没有迁移锁。
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
 
@@ -154,10 +154,10 @@ func main() {
 | 不可重试的错误用 `publish.Permanent(err)` 包装 | 无意义重试到 `MaxAttempts`，延迟死信告警 |
 | 消费端按 `Message.ID` 幂等 | 重复消费造成业务副作用 |
 | `Migrate` 只由单点执行 | 并发 `AutoMigrate` 可能撞重复索引等 DDL 错误 |
-| `Lease > PublishTimeout + WritebackTimeout` | 配置校验只要求大于 `PublishTimeout`；写回余量不足会放大重复投递 |
+| `Lease > PublishTimeout + WritebackTimeout` | 配置校验强制；写回余量不足会放大重复投递 |
 | 不要直接读写 outbox 表来"修状态" | 绕过栅栏和租约；运维操作见 `gorm-outbox-ops` skill |
 
-字段上限：`Route` ≤ 128 字符；`Payload` 非空且 ≤ `MaxPayload`（默认 65535 字节）；`Headers` 序列化后 ≤ 8 KiB；
+字段上限：`Route` 不超过 128 字符；`Payload` 非空且不超过 `MaxPayload`（默认 65535 字节）；`Headers` 序列化后不超过 8 KiB；
 `last_error` 截断到 512 字符。表名必须匹配 `^[a-z][a-z0-9_]{0,63}$` 并以 `_outbox` 结尾。
 
 ## 参考文件

@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// validConfig 返回一份可通过校验的最小配置。
 func validConfig() Config {
 	return Config{Table: "orders_outbox", Route: "order.created"}
 }
@@ -20,20 +21,21 @@ func TestConfigDefaults(t *testing.T) {
 	}
 
 	want := Config{
-		Table:            "orders_outbox",
-		Route:            "order.created",
-		Workers:          2,
-		BatchSize:        200,
-		IdleInterval:     time.Second,
-		ErrorInterval:    time.Second,
-		MinRetryInterval: 25 * time.Millisecond,
-		Lease:            60 * time.Second,
-		PublishTimeout:   30 * time.Second,
-		WritebackTimeout: 10 * time.Second,
-		MaxAttempts:      30,
-		BackoffBase:      time.Second,
-		BackoffMax:       30 * time.Second,
-		StoreLogInterval: 10 * time.Second,
+		Table:              "orders_outbox",
+		Route:              "order.created",
+		Workers:            2,
+		BatchSize:          200,
+		IdleInterval:       time.Second,
+		ErrorInterval:      time.Second,
+		MinRetryInterval:   25 * time.Millisecond,
+		Lease:              60 * time.Second,
+		PublishTimeout:     30 * time.Second,
+		WritebackTimeout:   10 * time.Second,
+		MaxAttempts:        30,
+		BackoffBase:        time.Second,
+		BackoffMax:         30 * time.Second,
+		StoreLogInterval:   10 * time.Second,
+		PublishLogInterval: 10 * time.Second,
 	}
 	if c != want {
 		t.Fatalf("默认值不匹配:\n got %+v\nwant %+v", c, want)
@@ -52,20 +54,21 @@ func TestConfigDefaults(t *testing.T) {
 // TestConfigExplicitValuesPreserved 验证显式配置不会被 Validate 覆盖。
 func TestConfigExplicitValuesPreserved(t *testing.T) {
 	c := Config{
-		Table:            "orders_outbox",
-		Route:            "order.created",
-		Workers:          3,
-		BatchSize:        50,
-		IdleInterval:     2 * time.Second,
-		ErrorInterval:    3 * time.Second,
-		MinRetryInterval: 10 * time.Millisecond,
-		Lease:            2 * time.Minute,
-		PublishTimeout:   45 * time.Second,
-		WritebackTimeout: 20 * time.Second,
-		MaxAttempts:      7,
-		BackoffBase:      2 * time.Second,
-		BackoffMax:       time.Minute,
-		StoreLogInterval: 5 * time.Second,
+		Table:              "orders_outbox",
+		Route:              "order.created",
+		Workers:            3,
+		BatchSize:          50,
+		IdleInterval:       2 * time.Second,
+		ErrorInterval:      3 * time.Second,
+		MinRetryInterval:   10 * time.Millisecond,
+		Lease:              2 * time.Minute,
+		PublishTimeout:     45 * time.Second,
+		WritebackTimeout:   20 * time.Second,
+		MaxAttempts:        7,
+		BackoffBase:        2 * time.Second,
+		BackoffMax:         time.Minute,
+		StoreLogInterval:   5 * time.Second,
+		PublishLogInterval: 2 * time.Second,
 	}
 	before := c
 	if err := c.Validate(); err != nil {
@@ -89,6 +92,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		{"route empty", func(c *Config) { c.Route = "" }},
 		{"route too long", func(c *Config) { c.Route = strings.Repeat("r", obstore.ModelLimit.Route+1) }},
 		{"store log interval negative", func(c *Config) { c.StoreLogInterval = -time.Second }},
+		{"publish log interval negative", func(c *Config) { c.PublishLogInterval = -time.Second }},
 		{"workers negative", func(c *Config) { c.Workers = -1 }},
 		{"batch negative", func(c *Config) { c.BatchSize = -1 }},
 		{"batch too big", func(c *Config) { c.BatchSize = 1001 }},
@@ -97,9 +101,19 @@ func TestConfigValidationErrors(t *testing.T) {
 		{"min retry negative", func(c *Config) { c.MinRetryInterval = -time.Millisecond }},
 		{"publish timeout negative", func(c *Config) { c.PublishTimeout = -time.Second }},
 		{"writeback timeout negative", func(c *Config) { c.WritebackTimeout = -time.Second }},
-		{"lease equals publish", func(c *Config) { c.Lease = 30 * time.Second; c.PublishTimeout = 30 * time.Second }},
+		{"lease equals publish plus writeback", func(c *Config) {
+			c.Lease = 40 * time.Second
+			c.PublishTimeout = 30 * time.Second
+			c.WritebackTimeout = 10 * time.Second
+		}},
+		{"lease below publish plus writeback", func(c *Config) {
+			c.Lease = 35 * time.Second
+			c.PublishTimeout = 30 * time.Second
+			c.WritebackTimeout = 10 * time.Second
+		}},
 		{"lease less than publish", func(c *Config) { c.Lease = 10 * time.Second; c.PublishTimeout = 30 * time.Second }},
 		{"max attempts negative", func(c *Config) { c.MaxAttempts = -1 }},
+		{"max attempts above cap", func(c *Config) { c.MaxAttempts = 1001 }},
 		{"backoff base negative", func(c *Config) { c.BackoffBase = -time.Second }},
 		{"backoff max below base", func(c *Config) { c.BackoffBase = time.Second; c.BackoffMax = 500 * time.Millisecond }},
 	}
@@ -125,8 +139,13 @@ func TestConfigBoundaryValues(t *testing.T) {
 		{"batch 1", func(c *Config) { c.BatchSize = 1 }},
 		{"batch 1000", func(c *Config) { c.BatchSize = 1000 }},
 		{"max attempts 1", func(c *Config) { c.MaxAttempts = 1 }},
+		{"max attempts at cap", func(c *Config) { c.MaxAttempts = 1000 }},
 		{"backoff max equals base", func(c *Config) { c.BackoffBase = time.Second; c.BackoffMax = time.Second }},
-		{"lease just above publish", func(c *Config) { c.Lease = 31 * time.Second; c.PublishTimeout = 30 * time.Second }},
+		{"lease just above publish plus writeback", func(c *Config) {
+			c.Lease = 40*time.Second + time.Nanosecond
+			c.PublishTimeout = 30 * time.Second
+			c.WritebackTimeout = 10 * time.Second
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

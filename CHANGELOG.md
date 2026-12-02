@@ -8,9 +8,21 @@ Versions follow SemVer. During 0.x, minor releases may change the API; check thi
 
 Fixes and small additions on top of v0.1.0:
 
+- `Writer.Migrate` now takes a `context.Context` as its first argument (`Migrate(ctx, db)`); the
+  context is passed through to `AutoMigrate`. Migration: pass the startup or migration-job context.
+- A `nil` `*gorm.DB` handle is now rejected with an error instead of panicking on a nil dereference:
+  `Writer.Insert` / `Writer.Requeue` / `Writer.Migrate` and every `internal/store` primitive. What is
+  still *not* checked at runtime is whether the handle is really a transaction: passing a plain `db`
+  to `Insert` stays a silent dual-write bug by design, because the library does not inspect
+  transaction state.
+- `drain.Config.Validate` now requires `Lease > PublishTimeout + WritebackTimeout` instead of only
+  `Lease > PublishTimeout`. The lease covers the whole claim window (publish, then writeback), so a
+  lease shorter than the sum let another instance re-claim rows while the first was still writing
+  back, amplifying duplicates and making the `attempts` fence miss. Migration: raise `Lease` above
+  the sum; the defaults (60s > 30s + 10s) already satisfy it.
 - `internal/store` docs now state explicitly that claim order is undefined: it usually follows
   `idx_outbox_claim` (approximately earliest-due-first) but that is the optimizer's plan, not a
-  promise. A deliberate non-change: adding `ORDER BY scheduled_at` was tested and rejected — on
+  promise. A deliberate non-change: adding `ORDER BY scheduled_at` was tested and rejected. On
   MySQL 8.4 it triggers a filesort, and under `FOR UPDATE SKIP LOCKED` a filesort locks every
   matching row instead of stopping at `LIMIT`, which collapses concurrent claiming. Consumers
   needing order must reassemble with `Message.ID`. No behavior change.
@@ -21,6 +33,27 @@ Fixes and small additions on top of v0.1.0:
   window, so one flapping table no longer swallows another table's failure logs. New options
   `WithQueueSize` (pending-queue capacity, default 1024) and `WithWarnLogInterval` (failure-log
   window, per table, default 10s); zero means the default and negatives are rejected by `New`.
+  `WithPublishTimeout` now follows the same rule: zero means the default 200ms, negatives are
+  rejected by `New` (previously both produced an already-expired publish context).
+- `publish.PublishEach` now checks `ctx.Err()` before each call. Once the batch context is done it
+  stops calling `fn` and returns `ctx.Err()` (raw, retryable) for the remaining messages, instead
+  of invoking every remaining item past the deadline. Messages skipped this way count as a
+  retryable failure and are retried later. It cannot interrupt a call already blocked inside `fn`,
+  so publishers must still honor `ctx` themselves.
+- `examples/kafkapublisher` and the Kafka guidance in `outbox/skills` now treat only a
+  `*kerr.Error` with `Retriable=false` as permanent, with `kerr.UnknownServerError` kept retryable
+  (it covers transient broker-side errors and error codes the client does not know). franz-go
+  client sentinels (`ErrClientClosed`, `ErrMaxBuffered`, `ErrRecordTimeout`, `ErrRecordRetries`,
+  `ErrAborting`) and transport errors are not `*kerr.Error`, so the old "not retriable means
+  permanent" rule dead-lettered records on client restart or network blips instead of retrying them.
+- New `drain.Config.PublishLogInterval` (default 10s; zero means default, negative is rejected). Every
+  failed message now attempts an `outbox: 消息投递失败` log and this window gates them; the former
+  per-batch 5-line cap and the "batch had many failures" summary log are removed. Before, a worker
+  retrying a failing full batch every `MinRetryInterval` could emit hundreds of lines per second;
+  detailed per-message diagnosis now relies on the `last_error` column, metrics, or a smaller window.
+- `drain.Config.Validate` now rejects `MaxAttempts > 1000`; the allowed range is `[1, 1000]`.
+  A retry limit that large is always a misconfiguration, and keeping it bounded also keeps the
+  `attempts` column (signed 32-bit MySQL `INT`) far from its upper bound.
 - The `outbox` package doc example no longer swallows errors; `examples/handlerpublisher` now
   documents that a handler panic becomes a retryable error, so deterministic failures should
   return `publish.Permanent(err)` instead of panicking.

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `mysql` | `127.0.0.1:3306` | MySQL 8.4，库/用户由 `.env` 创建 |
 | `redis-node1..6` | `127.0.0.1:7001..7006` | 3 主 3 从 Redis Cluster |
-| `redis-cluster-init` | — | 一次性建集群；已就绪则跳过 |
+| `redis-cluster-init` | 无 | 一次性建集群；已就绪则跳过 |
 
 Compose 项目名固定为 `gorm_outbox`，容器名固定为 `outbox-*`；数据使用命名卷，删除容器不会丢数据。
 

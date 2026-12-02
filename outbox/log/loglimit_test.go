@@ -33,6 +33,34 @@ func TestLimiterWindow(t *testing.T) {
 	}
 }
 
+// TestLimiterNonPositiveWindow 验证窗口不大于 0 时不限流。
+func TestLimiterNonPositiveWindow(t *testing.T) {
+	for _, window := range []time.Duration{0, -time.Second} {
+		l := NewLimiter(window)
+		now := time.Unix(1_700_000_000, 0)
+		for i := range 3 {
+			if !l.Allow(now) {
+				t.Fatalf("window=%s 第 %d 次应放行", window, i)
+			}
+		}
+	}
+}
+
+// TestLimiterClockRollback 验证时钟回拨时保持抑制，不误放行。
+func TestLimiterClockRollback(t *testing.T) {
+	l := NewLimiter(10 * time.Second)
+	now := time.Unix(1_700_000_000, 0)
+	if !l.Allow(now) {
+		t.Fatal("窗口起点应放行")
+	}
+	if l.Allow(now.Add(-time.Second)) {
+		t.Fatal("时钟回拨时应抑制")
+	}
+	if l.Allow(now) {
+		t.Fatal("回拨后回到原时刻仍在窗口内")
+	}
+}
+
 // TestLimiterInstancesAreIndependent 验证不同限流器实例互不影响。
 func TestLimiterInstancesAreIndependent(t *testing.T) {
 	a := NewLimiter(time.Minute)

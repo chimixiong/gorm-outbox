@@ -20,7 +20,7 @@ w, err := write.NewWriter(&write.Config{
 | --- | --- | --- | --- |
 | `Table` | 无 | 必填，规则见上 | Writer 按它绑定内部 SQL 层 |
 | `MaxPayload` | 65535 字节 | 0 表示默认；负数或 > 65535 报错 | 单条 Payload 字节上限；不得超过 MySQL BLOB 上限 |
-| `NotifyLogInterval` | 10s | `> 0` | Notify 失败日志限流窗口 |
+| `NotifyLogInterval` | 10s | 0 表示默认 10s、负数报错 | Notify 失败日志限流窗口 |
 
 零值表示"用默认"；负数会报错。`Validate()` 只在这里生效，`NewWriter` 内部会再调一次。
 
@@ -28,7 +28,7 @@ w, err := write.NewWriter(&write.Config{
 
 ```go
 // 发布任务 / 迁移 job / 单实例启动：建表或补齐缺失结构，可重复执行。
-if err := w.Migrate(db); err != nil {
+if err := w.Migrate(ctx, db); err != nil {
 	return fmt.Errorf("outbox 建表失败: %w", err)
 }
 ```
@@ -59,7 +59,8 @@ w.Notify(ctx) // 提交成功后才通知
 
 要点：
 
-- `tx` 必须是正在进行中的事务句柄。库不做运行时检查；传普通 `db` 会写出幽灵消息，跨库事务也没有原子性。
+- `tx` 必须是正在进行中的事务句柄。传 `nil` 会返回 error，但"是不是真的处在事务里"库不做运行时检查：
+  传普通 `db` 不报错，只会写出幽灵消息、跨库事务也没有原子性。原子性由调用方与事务边界保证。
 - 一次可传多条消息，同一事务内原子写入；空切片返回 nil。
 - 任一条消息校验失败，整次 `Insert` 返回 error；调用方应把 error 返回给事务回调以回滚。
 - `Insert` 不写 `scheduled_at`，首投时间由列默认值 `CURRENT_TIMESTAMP(3)` 生成；不要依赖应用时钟。
@@ -91,9 +92,9 @@ message.NewMessage(payload,
 
 | 字段 | 规则 |
 | --- | --- |
-| `Route` | 非空，按 UTF-8 字符数 ≤ 128 |
-| `Payload` | 非空，字节数 ≤ `Config.MaxPayload`（默认 65535 字节） |
-| `Headers` | JSON 序列化后 ≤ 8 KiB |
+| `Route` | 非空，按 UTF-8 字符数不超过 128 |
+| `Payload` | 非空，字节数不超过 `Config.MaxPayload`（默认 65535 字节） |
+| `Headers` | JSON 序列化后不超过 8 KiB |
 
 `Insert` 不返回生成的 ID；写侧也不能指定 `ScheduledAt`，延迟投递需要在 outbox 之外实现。
 

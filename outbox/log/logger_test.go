@@ -7,6 +7,7 @@ import (
 	"testing"
 )
 
+// recordingLogger 记录各级别日志调用，用于断言默认日志落点。
 type recordingLogger struct {
 	calls []string
 }

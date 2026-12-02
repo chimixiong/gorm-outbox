@@ -193,16 +193,19 @@ func TestJitterSmallDurations(t *testing.T) {
 	}
 }
 
-// TestPublishFailureLogLimit 验证单轮失败日志只展示前 5 条，并额外记一条汇总。
-func TestPublishFailureLogLimit(t *testing.T) {
+// TestPublishFailureLogWindow 验证每条失败都尝试记日志，但按 PublishLogInterval 采样：
+// 窗口内只出一条明细。
+func TestPublishFailureLogWindow(t *testing.T) {
+	cfg := drainerCfg("orders_outbox")
+	cfg.PublishLogInterval = time.Hour
 	const total = 7
 	msgs := make([]*message.Message, total)
 	for i := range msgs {
 		msgs[i] = &message.Message{ID: int64(i + 1), Route: "r", Attempts: 1}
 	}
-	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
+	d, err := newDrainer(cfg, nil, &fakeStore{},
 		publish.PublishFunc(func(context.Context, []*message.Message) []error {
-			errs := make([]error, len(msgs))
+			errs := make([]error, total)
 			for i := range errs {
 				errs[i] = errors.New("downstream failed")
 			}
@@ -215,18 +218,10 @@ func TestPublishFailureLogLimit(t *testing.T) {
 	d.logger = logger
 
 	d.publish(context.Background(), msgs)
+	d.publish(context.Background(), msgs)
 
-	var perMessage, summary int
-	for _, call := range logger.calls {
-		switch call {
-		case "warn:outbox: 消息投递失败":
-			perMessage++
-		case "warn:outbox: 本轮投递失败较多，仅展示前 5 条":
-			summary++
-		}
-	}
-	if perMessage != 5 || summary != 1 {
-		t.Fatalf("失败日志条数 = %d 条明细 + %d 条汇总，日志: %v", perMessage, summary, logger.calls)
+	if len(logger.calls) != 1 || logger.calls[0] != "warn:outbox: 消息投递失败" {
+		t.Fatalf("失败日志 = %v, want 窗口内仅一条明细", logger.calls)
 	}
 }
 

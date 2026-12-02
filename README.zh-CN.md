@@ -6,11 +6,11 @@
 
 事务性 Outbox 组件：业务写入与消息投递在**同一个数据库事务**里完成，后台 Drainer 负责投递。
 
-它解决的是双写不一致。先写库再发消息，发消息失败消息就丢了；先发消息再写库，事务回滚了消息已经飞出去。把消息写进业务库的同一个事务，再由后台进程投递，就不会出现「有业务行没消息」或「有消息没业务行」。
+它解决的是双写不一致。先写库再发消息，发消息失败消息就丢了；先发消息再写库，事务回滚了消息已经飞出去。把消息写进业务库的同一个事务，再由后台进程投递，就不会出现"有业务行没消息"或"有消息没业务行"。
 
 - 单表即队列：每个业务流一张 `<name>_outbox`，领取用 `FOR UPDATE SKIP LOCKED` 加租约，多实例天然协作
 - 无中间件依赖：核心包只依赖 GORM 与标准库，Kafka、Redis、HTTP 都是可选适配器
-- 唤醒只做加速：不接 Redis 也能跑，接了只是把最低延迟从「一个轮询间隔」降到毫秒级
+- 唤醒只做加速：不接 Redis 也能跑，接了只是把最低延迟从"一个轮询间隔"降到毫秒级
 
 ## 安装
 
@@ -34,7 +34,7 @@ go get github.com/chimixiong/gorm-outbox
 | 死信 | 通过 `dead_at` 保留，人工 `Writer.Requeue` 重放 |
 | 不保证 | exactly-once、投递历史、`ScheduledAt` 精确性、payload 与业务表内容一致 |
 
-需要顺序时用 `Message.ID` 做「只接受更新的」消费端重组。需要下游分区（如 Kafka key）时，由业务把分区键放进 payload 或 headers，并在自己的 Publisher 里映射；组件不提供 `msg_key`。
+需要顺序时用 `Message.ID` 做"只接受更新的"消费端重组。需要下游分区（如 Kafka key）时，由业务把分区键放进 payload 或 headers，并在自己的 Publisher 里映射；组件不提供 `msg_key`。
 
 ## 工作流程
 
@@ -101,7 +101,7 @@ func main() {
 	}
 
 	// 建表（发布任务或单实例执行；库不提供迁移锁）
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
 
@@ -142,6 +142,12 @@ func main() {
 
 投递侧接进程生命周期时，用独立 ctx 等它收尾。`Close` 幂等，但不做停机前排空：未写回的行仍持有租约，过期后会被下一个进程领走。
 
+取消被刻意当作可重试失败处理：批次 ctx 结束后 `publish.PublishEach` 不再调用 Publisher，剩余消息
+统一返回 ctx 错误，于是 `Run` 把它们按"重试"写回：`attempts` 加 1，`scheduled_at` 往后推一个退避。
+这些消息确实没被确认投递过，所以这是预期行为，不是缺陷。代价是每次优雅停机都会让在途批次消耗一次
+`attempts` 并叠加一次退避：滚动重启频繁、或 `BackoffBase` 调得很短的部署，会比稳态更快逼近
+`MaxAttempts`，`MaxAttempts` 要按这个节奏预留。这样被中断的行 `last_error` 会记为 `context canceled`。
+
 ```go
 errCh := make(chan error, 1)
 go func() { errCh <- d.Run(ctx) }()
@@ -173,18 +179,18 @@ _ = d.Close(closeCtx)
 | `locked_until` | 领取租约；崩溃后自动过期 |
 | `last_error` | 最近失败原因（按字符截断到 512） |
 | `dead_at` | 死信标记；死信行 `scheduled_at` 通过数据库时钟推到 100 年后 |
-| `created_at` / `updated_at` | GORM 维护的行时间戳 |
+| `created_at` / `updated_at` | 行时间戳。`created_at` 来自应用时钟（插入时 GORM autotime 写入）；`updated_at` 在每次领取与写回时由数据库时钟 `NOW(3)` 写入。两者时钟源不同，应用时钟偏移时两列会互相矛盾。投递判断不用它们，也不要用它们做告警 |
 
 索引为 `idx_outbox_claim(route, dead_at, scheduled_at)`，时间列 `datetime(3)`。
 新表由 `Migrate` 直接创建索引；已有表缺少该索引时会补建，但不修改已有索引定义。旧索引 `(route, scheduled_at)` 需要手工重建，旧 `idx_outbox_dead` 需要手工删除。
 
-表名规则：必须以 `_outbox` 结尾，`^[a-z][a-z0-9_]*$`，最长 64 字符。`NewWriter` 与 `NewDrainer` 在构造时校验；`Migrate` 与 `Requeue` 使用已绑定的表，不再接收表名。
+表名规则：必须以 `_outbox` 结尾，`^[a-z][a-z0-9_]{0,63}$`，最长 64 字符。`NewWriter` 与 `NewDrainer` 在构造时校验；`Migrate` 与 `Requeue` 使用已绑定的表，不再接收表名。
 
 ## API 速查
 
 | 角色 | 符号 |
 | --- | --- |
-| 建表 | `Writer.Migrate(db)` |
+| 建表 | `Writer.Migrate(ctx, db)` |
 | 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader`、`Insert`/`Notify` |
 | 投递 | `drain.NewDrainer`、`drain.WithSubscriber`、`Run`/`Close`/`RunOnce`/`RunOnceRoute` |
 | 运维 | `Writer.Requeue` 重放死信 |
@@ -206,15 +212,16 @@ _ = d.Close(closeCtx)
 | `MaxPayload`（`write.Config`） | 65535 字节 | 单条 payload 上限，受 MySQL `BLOB` 列限制 |
 | `NotifyLogInterval`（`write.Config`） | 10s | 通知失败日志限流窗口 |
 | `StoreLogInterval`（`drain.Config`） | 10s | 数据库错误日志限流窗口 |
+| `PublishLogInterval`（`drain.Config`） | 10s | 投递失败逐条日志的采样窗口；每条失败都尝试记录，由窗口限流 |
 | `Workers` | 2 | 并发轮次数 |
 | `BatchSize` | 200 | 单轮领取上限，1 到 1000 |
 | `IdleInterval` | 1s | 无积压时的轮询间隔 |
 | `ErrorInterval` | 1s | 领取失败后的退避 |
 | `MinRetryInterval` | 25ms | 满批但有失败时的最小间隔 |
-| `Lease` | 60s | 必须大于 `PublishTimeout`；建议再留出 `WritebackTimeout` 余量 |
+| `Lease` | 60s | 必须大于 `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | 单批投递的 ctx 截止（尽力而为），必须大于 0 |
 | `WritebackTimeout` | 10s | 单批写回预算；脱离 Run 取消，必须大于 0 |
-| `MaxAttempts` | 30 | 达上限进死信 |
+| `MaxAttempts` | 30 | 达上限进死信；必须在 [1, 1000] |
 | `BackoffBase` / `BackoffMax` | 1s / 30s | equal jitter 落在 `[d/2, d)` |
 
 
@@ -222,7 +229,7 @@ _ = d.Close(closeCtx)
 
 | 误用 | 后果 | 能否拦住 |
 | --- | --- | --- |
-| `Insert(ctx, db, msg)` 传普通 db | 幽灵消息（消息已提交、业务可能回滚） | 无运行时检查，必须遵守事务契约 |
+| `Insert(ctx, db, msg)` 传普通 db | 幽灵消息（消息已提交、业务可能回滚） | `nil` 会报错；但"是不是真的处在事务里"不做运行时检查，必须遵守事务契约 |
 | `Insert` 传入另一数据库实例的事务 | 没有跨库原子性，消息可能独立提交 | 不能；同库原子性由调用方保证 |
 | 事务提交之后才 `Insert` | 回到双写，写库成功、outbox 失败即丢失 | 不能，只能靠代码评审 |
 | `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比启动日志 |
@@ -247,7 +254,7 @@ SELECT 'orders_outbox' AS tbl,
          MIN(CASE WHEN locked_until IS NULL OR locked_until <= NOW(3) THEN scheduled_at END),
          NOW(3)) AS due_age_seconds,
        MAX(attempts) AS max_attempts,
-       SUM(locked_until > NOW(3)) AS locked
+       COALESCE(SUM(locked_until > NOW(3)), 0) AS locked
   FROM orders_outbox WHERE dead_at IS NULL AND scheduled_at <= NOW(3);
 ```
 
@@ -282,7 +289,7 @@ DELETE FROM orders_outbox
 
 ### 重启与 attempts
 
-每次「领取后进程挂掉」都会让 `attempts` 加一。滚动发布只造成少量上涨；崩溃循环可能把正常消息推进死信。先修稳进程，必要时临时调大 `MaxAttempts`，修复后对死信 `Requeue`。
+每次"领取后进程挂掉"都会让 `attempts` 加一。滚动发布只造成少量上涨；崩溃循环可能把正常消息推进死信。先修稳进程，必要时临时调大 `MaxAttempts`，修复后对死信 `Requeue`。
 
 ### 时区与 DSN
 
@@ -300,7 +307,7 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 
 **能换 PostgreSQL 吗？** 不能。SQL 直接写 MySQL 语法（`FOR UPDATE SKIP LOCKED`、`DATE_ADD`、`NOW(3)`），非 MySQL 连接在真正执行这些语句时才会报错。
 
-**能延迟投递或拿到插入后的 ID 吗？** 不能。写侧不接受 `ScheduledAt`，`Insert` 也不返回生成的 ID；`scheduled_at` 只服务重试退避。延迟任务请放在 outbox 之外，或在业务表里按关联键查询。
+**能延迟投递或拿到插入后的 ID 吗？** 不能。写侧不接受 `ScheduledAt`，`Insert` 也不返回生成的 ID；`scheduled_at` 只服务重试退避。延迟任务放在 outbox 之外，或使用单独的调度表；需要事后定位该行时，把关联数据写进 payload 或 headers。
 
 ## 已知取舍
 
@@ -309,10 +316,12 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 - 一个 Drainer 只认一条 route：每个 route 值起一个 Drainer；同一 `(表, route)` 可以起多个实例，靠 `FOR UPDATE SKIP LOCKED` 与租约协作。
 - 成功即删：没有投递历史
 - `PublishTimeout` 是尽力而为：防重复靠租约加 `attempts` 栅栏
-- `WritebackTimeout` 是停机写回预算；它不计入 `Lease`，高延迟部署应让 `Lease > PublishTimeout + WritebackTimeout`
+- `WritebackTimeout` 是停机写回预算；领取窗口覆盖投递加写回，因此 `Validate` 要求 `Lease > PublishTimeout + WritebackTimeout`
 - 死信查询与清理按 `dead_at` 扫描，没有专用索引；清理请小批量执行。
-- 单批最多持有 `BatchSize × MaxPayload` 字节；默认约 13 MiB/worker，`BatchSize=1000` 时可达 65 MiB。内存紧张时调小 `BatchSize`/`MaxPayload`，大对象放对象存储
-- `headers` 按 `Writer.Insert` 写入的结构读取；用户自行改表导致结构变化时，`Claim` 会直接报错，库不校验也不修复
+- 单批最多持有 `BatchSize` 乘 `MaxPayload` 字节；默认约 13 MiB/worker，`BatchSize=1000` 时可达 65 MiB。内存紧张时调小 `BatchSize`/`MaxPayload`，大对象放对象存储
+- `headers` 按 `Writer.Insert` 写入的结构读取；手工改表产生的坏行（例如 `headers` 不是合法 JSON）会让
+  `Claim` 整批失败，该 route 永久停摆：`attempts` 只在领取成功后自增，坏行永远到不了 `MaxAttempts`，
+  也不会自动进死信。按 id 把该行 `dead_at` 置位隔离。库不校验也不修复用户改过的行。
 
 ## 开发与测试
 

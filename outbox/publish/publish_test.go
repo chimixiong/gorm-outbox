@@ -12,6 +12,7 @@ import (
 
 var _ Publisher = PublishFunc(nil)
 
+// ctxKey 是测试用的 context 键。
 type ctxKey struct{}
 
 // TestPublishFunc 验证函数适配器透传 ctx 和消息切片。
@@ -97,6 +98,53 @@ func TestPublishEachEmpty(t *testing.T) {
 	}
 }
 
+// TestPublishEachStopsOnDoneContext 验证 ctx 已结束时不再调用 fn，剩余项全部返回 ctx.Err()。
+func TestPublishEachStopsOnDoneContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	msgs := []*message.Message{{ID: 1}, {ID: 2}, {ID: 3}}
+	calls := 0
+	errs := PublishEach(ctx, msgs, func(context.Context, *message.Message) error {
+		calls++
+		return nil
+	})
+	if calls != 0 {
+		t.Fatalf("fn 调用次数 = %d, want 0", calls)
+	}
+	if len(errs) != len(msgs) {
+		t.Fatalf("len(errs) = %d, want %d", len(errs), len(msgs))
+	}
+	for i := range errs {
+		if !errors.Is(errs[i], context.Canceled) {
+			t.Errorf("errs[%d] = %v, want context.Canceled", i, errs[i])
+		}
+	}
+}
+
+// TestPublishEachChecksBetweenItems 验证 fn 中途取消 ctx 后，后续条目不再调用。
+func TestPublishEachChecksBetweenItems(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	msgs := []*message.Message{{ID: 1}, {ID: 2}, {ID: 3}}
+	var seen []int64
+	errs := PublishEach(ctx, msgs, func(_ context.Context, m *message.Message) error {
+		seen = append(seen, m.ID)
+		if m.ID == 2 {
+			cancel()
+		}
+		return nil
+	})
+	if len(seen) != 2 || seen[0] != 1 || seen[1] != 2 {
+		t.Fatalf("fn 收到 %v, want [1 2]", seen)
+	}
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("已调用条目应成功: %v", errs)
+	}
+	if !errors.Is(errs[2], context.Canceled) {
+		t.Fatalf("errs[2] = %v, want context.Canceled", errs[2])
+	}
+}
+
+// customError 是可被 errors.Is 识别的自定义错误。
 type customError struct{ msg string }
 
 func (e *customError) Error() string { return e.msg }

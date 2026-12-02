@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -75,7 +76,7 @@ func TestMigrate(t *testing.T) {
 			t.Errorf("列 %s 长度 = %d, want %d", col, got, want)
 		}
 	}
-	if err := mustStore(t, table).Migrate(db); err != nil {
+	if err := mustStore(t, table).Migrate(context.Background(), db); err != nil {
 		t.Fatalf("重复 Migrate: %v", err)
 	}
 
@@ -95,7 +96,7 @@ func TestMigrate(t *testing.T) {
 	if err := db.Exec("INSERT INTO " + old + " (route, payload, scheduled_at) VALUES ('r', 'x', NOW(3))").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := mustStore(t, old).Migrate(db); err != nil {
+	if err := mustStore(t, old).Migrate(context.Background(), db); err != nil {
 		t.Fatalf("Migrate 旧表: %v", err)
 	}
 	if n := countRows(t, db, old, "1 = 1"); n != 1 {
@@ -114,7 +115,7 @@ func TestMigrateMultipleTables(t *testing.T) {
 		t.Cleanup(func() { _ = db.Migrator().DropTable(table) })
 	}
 	for _, table := range []string{a, b} {
-		if err := mustStore(t, table).Migrate(db); err != nil {
+		if err := mustStore(t, table).Migrate(context.Background(), db); err != nil {
 			t.Fatalf("Migrate %s: %v", table, err)
 		}
 	}

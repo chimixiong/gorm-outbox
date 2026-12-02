@@ -24,7 +24,7 @@ func newTestDrainer(t *testing.T, table string) (*drain.Drainer, <-chan struct{}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {

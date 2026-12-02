@@ -40,9 +40,18 @@ func (f PublishFunc) Publish(ctx context.Context, msgs []*message.Message) []err
 // PublishEach 把 msgs 逐条交给 fn，收集逐条结果。
 //
 // 它保证返回切片与 msgs 等长且下标对应，并把 panic 转成该条的错误。
+// 每条调用前检查 ctx：ctx 已结束就不再调用 fn，剩余项统一记为 ctx.Err()
+// （原样返回 context.Canceled / DeadlineExceeded，可重试）。这限制了过期后的额外调用，
+// 但无法打断已经卡在 fn 里的那条调用；单条调用的上界仍由 fn 响应 ctx 决定。
 func PublishEach(ctx context.Context, msgs []*message.Message, fn func(ctx context.Context, msg *message.Message) error) []error {
 	errs := make([]error, len(msgs))
 	for i := range msgs {
+		if err := ctx.Err(); err != nil {
+			for j := i; j < len(msgs); j++ {
+				errs[j] = err
+			}
+			return errs
+		}
 		errs[i] = publishOne(ctx, msgs[i], fn)
 	}
 	return errs

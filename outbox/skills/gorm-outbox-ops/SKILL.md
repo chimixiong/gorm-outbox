@@ -24,7 +24,7 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 | `locked_until` | 领取租约到期时间，NULL 表示空闲 |
 | `last_error` | 最近一次失败，按字符截断到 512 |
 | `dead_at` | 死信标记；死信行的 `scheduled_at` 由数据库时钟推到 100 年后 |
-| `created_at` / `updated_at` | 时间戳 |
+| `created_at` / `updated_at` | 时间戳。`created_at` 是应用时钟（插入时 GORM autotime），`updated_at` 在领取与写回时由数据库 `NOW(3)` 写入；时钟偏移时两列会互相矛盾，都别用来告警 |
 
 索引：`idx_outbox_claim(route, dead_at, scheduled_at)`；时间列都是 `datetime(3)`。旧表需要手工重建 Claim 索引并删除旧 `idx_outbox_dead`；`Migrate` 会补建缺失索引，但不修改已有索引定义。
 表名必须匹配 `^[a-z][a-z0-9_]{0,63}$` 并以 `_outbox` 结尾。
@@ -33,7 +33,7 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 
 | 动作 | 谁执行 | 说明 |
 | --- | --- | --- |
-| `Writer.Migrate(db)` | 发布任务 / 迁移 job / 单实例 | 建表并创建 `idx_outbox_claim`、补缺失列与索引；可重复执行，但**没有迁移锁**，不能每个实例都跑 |
+| `Writer.Migrate(ctx, db)` | 发布任务 / 迁移 job / 单实例 | 建表并创建 `idx_outbox_claim`、补缺失列与索引；可重复执行，但**没有迁移锁**，不能每个实例都跑 |
 
 - 多实例同时 `Migrate` 可能撞 `Duplicate key name` 等 DDL 错误，必须单点。
 - DSN 必须 `parseTime=True`；`loc` 与 MySQL 会话时区一致。首投时间用数据库时钟，但读取
@@ -154,14 +154,15 @@ UPDATE orders_outbox
 
 | 现象 | 可能原因 | 下一步 |
 | --- | --- | --- |
-| `pending_due` 高、`locked ≈ pending_due` | Publisher 慢/卡住，租约未到期 | 看 `PublishTimeout`、下游延迟、`outbox: 消息投递失败` 日志 |
+| `pending_due` 高、`locked` 接近 `pending_due` | Publisher 慢/卡住，租约未到期 | 看 `PublishTimeout`、下游延迟、`outbox: 消息投递失败` 日志 |
 | `pending_due` 高、`locked` 低 | Drainer 没跑、table 不一致、route 不匹配 | 核对启动日志的 `table`/`route`；`SELECT DISTINCT route` |
 | 某 route 有积压，其他正常 | 该 route 的 Drainer 或下游故障 | 按 route 查 `last_error`，单独处理 |
 | 所有 `scheduled_at` 都在未来 | 连续失败进入退避 | `SELECT last_error, COUNT(*) ... WHERE dead_at IS NULL GROUP BY last_error` |
 | 重启后出现死信 | 崩溃循环推高 `attempts` 到 `MaxAttempts` | 先稳定进程；必要时调高 `MaxAttempts`，再重放 |
-| 投递延迟底线 ~1s | 纯轮询，`IdleInterval=1s`，没接唤醒 | 接 `notify`/`redisnotify`，或调小 `IdleInterval` |
-| 单批内存过高 | `BatchSize × MaxPayload` 决定峰值 | 调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
+| 投递延迟底线约 1s | 纯轮询，`IdleInterval=1s`，没接唤醒 | 接 `notify`/`redisnotify`，或调小 `IdleInterval` |
+| 单批内存过高 | `BatchSize` 乘 `MaxPayload` 决定峰值 | 调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
 | `outbox: 数据库操作失败（本轮放弃，稍后重试）` | 连接池耗尽、锁等待、DDL、权限 | 查 MySQL 错误日志与连接池；该日志按 `StoreLogInterval` 限流，不代表只错了一次 |
+| 某 route 积压不降且反复报 Claim 扫描错误 | `headers` 坏行让整批 `Claim` 失败，route 永久停摆 | 按 id 隔离该行，见"坏行隔离" |
 | 重复消费 | at-least-once 正常现象 | 消费端按 `Message.ID` 幂等；重点查删除失败/租约过期 |
 
 补充：
@@ -171,13 +172,79 @@ UPDATE orders_outbox
 - 不要用 `Claim` 做巡检/看数据：它会打租约、烧 `attempts`，干扰真实投递。只读 SQL 即可。
 - 不要为了"回滚"手动清空 outbox：未投递消息会直接丢失。要停投递只需停掉 Drainer。
 
+### 坏行隔离
+
+`headers` 损坏（手工改表、写入方绕过库）会让该表的 `Claim` 整批报错。`attempts` 只在领取成功后
+自增，坏行不会进死信，route 会一直重试并永久停摆，日志被 `StoreLogInterval` 限流成一条。
+
+#### 第一步：定位坏行
+
+`Claim` 把 `headers` 反序列化成 `[]message.Header`，所以"顶层不是数组"或"某个元素不是对象"或
+"元素的 `key`/`value` 不是字符串"都会让整批失败。注意**不能只看 `JSON_TYPE(headers)`**：
+`[1,2]`、`[{"key":1,"value":"v"}]` 的顶层类型也是 `ARRAY`，一样会卡住 `Claim`。
+
+```sql
+SELECT t.id
+  FROM orders_outbox t
+ WHERE t.dead_at IS NULL
+   AND t.headers IS NOT NULL
+   AND JSON_TYPE(t.headers) <> 'NULL'
+   AND (JSON_TYPE(t.headers) <> 'ARRAY'
+        OR EXISTS (SELECT 1
+                     FROM JSON_TABLE(t.headers, '$[*]' COLUMNS(obj JSON PATH '$')) AS j
+                    WHERE JSON_TYPE(j.obj) <> 'OBJECT'
+                       OR (JSON_TYPE(JSON_EXTRACT(j.obj, '$.key')) IS NOT NULL
+                           AND JSON_TYPE(JSON_EXTRACT(j.obj, '$.key')) NOT IN ('STRING', 'NULL'))
+                       OR (JSON_TYPE(JSON_EXTRACT(j.obj, '$.value')) IS NOT NULL
+                           AND JSON_TYPE(JSON_EXTRACT(j.obj, '$.value')) NOT IN ('STRING', 'NULL'))));
+```
+
+要点：
+
+- `headers IS NULL` 是合法状态（写侧可以不带消息头）。JSON 字面量 `null` 也合法，所以要显式排除
+  `JSON_TYPE(headers) = 'NULL'`。
+- `JSON_EXTRACT` 取不存在的路径返回 SQL NULL，`JSON_TYPE` 为 SQL NULL 而不是 `'NULL'`，因此缺字段、
+  字段是 `null`、多出其他字段、字段名大小写不同（`Key`/`KEY`）都能反序列化成功，必须放行。
+- `JSON_TABLE` 需要 MySQL 8.0+。确认结果与 Drainer 日志里的 `json: cannot unmarshal` 报错对齐后再往下走。
+
+这条 SQL 已用 `json.Unmarshal` 逐行对照 21 种 `headers` 形态（含 `[{}]`、`[{"Key":..}]`、
+`[{"key":null,..}]`、`[1,2]`、`"s"`、`5`、`null`、`[[1]]`、`[false]`），命中集合与 `Claim` 实际失败一致，
+无遗漏、无误报。
+
+#### 第二步：按 id 隔离
+
+```sql
+-- 先确认目标行；不要用 Claim 巡检。
+SELECT id, route, attempts, scheduled_at, last_error
+  FROM orders_outbox
+ WHERE id = ?;
+
+-- 设 dead_at 后不再被 Claim；locked_until 非空说明仍有在途处理，等租约过期再执行。
+UPDATE orders_outbox
+   SET dead_at    = NOW(3),
+       last_error = LEFT(CONCAT('manual isolate: ', COALESCE(last_error, '')), 512),
+       updated_at = NOW(3)
+ WHERE id = ?
+   AND dead_at IS NULL
+   AND locked_until IS NULL;
+```
+
+隔离后该行按死信管理：导出留档，或修复 `headers` 后用 `Writer.Requeue` 放回。只对确认的 id 执行，
+不要批量 UPDATE 整个表。
+
+#### 同类失效模式
+
+`attempts` 是有符号 32 位 `INT`。手工把它改到 `2147483647` 后，领取时的 `attempts + 1` 会撞
+`Out of range value for column 'attempts'`，`Claim` 整批失败：表现与坏行完全相同（route 永久停摆、
+`attempts` 不再增长）。`Config.Validate` 已把 `MaxAttempts` 限在 `[1, 1000]`，库自己走不到
+这一步，但手改数据可以。修法同样是按 id 把 `attempts` 调回正常范围，或置 `dead_at` 隔离。
+
 ## 日志速查
 
 | 日志 | 级别 | 含义 |
 | --- | --- | --- |
 | `outbox: 投递器启动` | Info | 含 `table`、`route`、`workers`、`batch`、`idle_interval`、`notify` |
-| `outbox: 消息投递失败` | Warn | 逐条失败，每轮最多展示 5 条；高频，需聚合 |
-| `outbox: 本轮投递失败较多，仅展示前 5 条` | Warn | 单轮失败超过 5 条 |
+| `outbox: 消息投递失败` | Warn | 逐条失败，按 `PublishLogInterval` 采样；高频，需聚合 |
 | `outbox: 消息进入死信` | Error | 写库成功后才出现；必须处理 |
 | `outbox: 数据库操作失败（本轮放弃，稍后重试）` | Error | 按 `StoreLogInterval` 限流 |
 | `outbox: 唤醒通知失败（仅影响延迟，不影响正确性）` | Warn | 按 `NotifyLogInterval` 限流；轮询兜底 |
@@ -191,14 +258,14 @@ UPDATE orders_outbox
 - `pending`（总未投递）包含未来退避行，不能当积压；巡检只用 `scheduled_at <= NOW(3)`。
 - 延迟底线由 `IdleInterval` 决定；唤醒只降低延迟，不保证。
 - 吞吐不足：先确认 Publisher/下游能力，再提高 `Workers`、`BatchSize`；盲目加 worker 只会放大下游压力。
-- 大量重复：检查 `PublishTimeout` 是否过短、`Lease` 是否有余量（应 `Lease > PublishTimeout + WritebackTimeout`），
+- 大量重复：检查 `PublishTimeout` 是否过短、`Lease` 是否有余量（校验要求 `Lease > PublishTimeout + WritebackTimeout`），
   以及 Publisher 是否把成功误报为失败。
 - 退避太激进：调大 `BackoffBase` / `BackoffMax`；检查永久错误是否漏包 `Permanent`。
 
 ## 变更检查清单
 
 1. 新表/新 route：先 `Migrate`（单点），再部署对应 route 的 Drainer，最后才放量写入。
-2. 升级：`Migrate` 单点执行 → 滚动实例。
+2. 升级：`Migrate` 单点执行，再滚动实例。
 3. 下线投递：停掉 Drainer；不要清表、不要删行。
 4. 调整 `Lease` / `PublishTimeout` / `MaxAttempts` / `BatchSize`：重启后生效，变更前确认下游超时与容量。
 5. Redis 唤醒故障：系统仍靠轮询工作，只影响延迟；恢复后无需补数据。

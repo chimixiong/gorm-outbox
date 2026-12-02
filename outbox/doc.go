@@ -5,7 +5,7 @@
 //
 //   - at-least-once：消息可能重复投递，消费端幂等是硬前提。
 //   - 不保证任何投递顺序：包括单实例、Workers 为 1。需要顺序时用 Message.ID 做消费端重组。
-//   - 组件不做去重。Message.ID 是提供给消费端去重/重组的字段。
+//   - 组件不做去重；Message.ID 供消费端去重或重组。
 //   - 唤醒（Notifier/Subscriber）只是加速器：通知丢失、重复、乱序都正常，关掉它系统仍然正确。
 //   - 不保证 exactly-once、投递历史、ScheduledAt 的精确性（只保证不早于）。
 //   - 成功即删；死信通过 dead_at 保留，需人工 Writer.Requeue 重放。
@@ -28,7 +28,7 @@
 //	if err != nil {
 //		return err
 //	}
-//	if err := w.Migrate(db); err != nil { // 建表；生产环境由发布任务单点执行
+//	if err := w.Migrate(ctx, db); err != nil { // 建表；生产环境由发布任务单点执行
 //		return err
 //	}
 //	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

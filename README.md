@@ -114,7 +114,7 @@ func main() {
 	}
 
 	// Create the table (release job or a single instance; there is no migration lock).
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
 
@@ -157,6 +157,15 @@ To attach the drainer to a process lifecycle, shut it down with an independent c
 idempotent but does not drain the queue: rows without a written-back result still hold their lease and
 are picked up by the next process once it expires.
 
+Cancellation is treated as a retryable failure on purpose. Once the batch context is done,
+`publish.PublishEach` stops calling the publisher and returns the context error for the remaining
+messages, so `Run` writes them back as retries: `attempts` is incremented and `scheduled_at` moves one
+backoff step into the future. This is intended, because those messages were never confirmed delivered.
+The practical consequence is that every graceful shutdown costs one `attempts` increment and one
+backoff step for the in-flight batch. Shutdown-heavy deployments (frequent rolling restarts, or short
+`BackoffBase`) climb toward `MaxAttempts` faster than steady state, so plan `MaxAttempts` accordingly.
+`last_error` will read `context canceled` for rows interrupted this way.
+
 ```go
 errCh := make(chan error, 1)
 go func() { errCh <- d.Run(ctx) }()
@@ -188,20 +197,20 @@ One `<name>_outbox` table per business flow, always with the same columns and in
 | `locked_until` | Claim lease; expires on its own after a crash |
 | `last_error` | Most recent failure, truncated to 512 characters |
 | `dead_at` | Dead letter marker; dead rows get `scheduled_at` pushed 100 years ahead via the database clock |
-| `created_at` / `updated_at` | Row timestamps maintained by GORM |
+| `created_at` / `updated_at` | Row timestamps. `created_at` comes from the application clock (GORM autotime at insert); `updated_at` is written by the database clock (`NOW(3)`) on every claim and writeback, so the two columns can disagree when clocks drift. Neither is used for delivery decisions, and neither should drive alerting |
 
 The index is `idx_outbox_claim(route, dead_at, scheduled_at)`; time columns use `datetime(3)`.
 `Migrate` creates the index on new tables and adds it when it is missing on an existing table; it does
 not alter an existing index definition. Rebuild old indexes and drop the legacy `idx_outbox_dead` manually.
 
-Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]*$` and stay within 64 characters.
+Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]{0,63}$` and stay within 64 characters.
 `NewWriter` and `NewDrainer` validate it at construction; `Migrate` and `Requeue` reuse the already-bound table.
 
 ## API cheatsheet
 
 | Purpose | Symbols |
 | --- | --- |
-| Schema | `Writer.Migrate(db)` |
+| Schema | `Writer.Migrate(ctx, db)` |
 | Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader`, `Insert`/`Notify` |
 | Deliver | `drain.NewDrainer`, `drain.WithSubscriber`, `Run`/`Close`/`RunOnce`/`RunOnceRoute` |
 | Operate | `Writer.Requeue` to replay dead letters |
@@ -226,15 +235,16 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 | `MaxPayload` (`write.Config`) | 65535 bytes | Per-message payload limit; capped by the MySQL `BLOB` column |
 | `NotifyLogInterval` (`write.Config`) | 10s | Rate limit window for notify failures |
 | `StoreLogInterval` (`drain.Config`) | 10s | Rate limit window for database errors |
+| `PublishLogInterval` (`drain.Config`) | 10s | Sampling window for per-message publish failure logs; every failure attempts a log, the window gates them |
 | `Workers` | 2 | Concurrent cycles |
 | `BatchSize` | 200 | Rows claimed per cycle, 1 to 1000 |
 | `IdleInterval` | 1s | Poll interval when there is no backlog |
 | `ErrorInterval` | 1s | Backoff after a failed claim |
 | `MinRetryInterval` | 25ms | Minimum gap when a full batch had failures |
-| `Lease` | 60s | Must be greater than `PublishTimeout`; leave room for `WritebackTimeout` |
+| `Lease` | 60s | Must be greater than `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | Per-batch context deadline (best effort), must be greater than 0 |
 | `WritebackTimeout` | 10s | Per-batch writeback budget; detached from `Run` cancellation, must be greater than 0 |
-| `MaxAttempts` | 30 | Reaching it moves the message to dead letters |
+| `MaxAttempts` | 30 | Reaching it moves the message to dead letters; must be in `[1, 1000]` |
 | `BackoffBase` / `BackoffMax` | 1s / 30s | Equal jitter lands in `[d/2, d)` |
 
 
@@ -242,7 +252,7 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 
 | Misuse | Consequence | Caught |
 | --- | --- | --- |
-| `Insert(ctx, db, msg)` with a plain db | Ghost message: committed while the business row rolls back | No runtime check; the transaction contract must be followed |
+| `Insert(ctx, db, msg)` with a plain db | Ghost message: committed while the business row rolls back | `nil` is rejected; whether the handle is really a transaction is not checked at runtime, so the contract must be followed |
 | `Insert` with a transaction from another database instance | No cross-database atomicity; the message can commit independently | No; same-database atomicity is the caller responsibility |
 | `Insert` after the transaction committed | Back to dual writes; a database success with an outbox failure loses the message | No, code review only |
 | `write.Config.Table` differs from `drain.Config.Table` | Writing table A while the Drainer watches table B, nothing is delivered | No, compare startup logs |
@@ -269,7 +279,7 @@ SELECT 'orders_outbox' AS tbl,
          MIN(CASE WHEN locked_until IS NULL OR locked_until <= NOW(3) THEN scheduled_at END),
          NOW(3)) AS due_age_seconds,
        MAX(attempts) AS max_attempts,
-       SUM(locked_until > NOW(3)) AS locked
+       COALESCE(SUM(locked_until > NOW(3)), 0) AS locked
   FROM orders_outbox WHERE dead_at IS NULL AND scheduled_at <= NOW(3);
 ```
 
@@ -339,8 +349,8 @@ so a non-MySQL connection fails when a MySQL-specific statement runs.
 
 **Can I schedule a message for later, or get the inserted ID?** No. The write side neither accepts
 `ScheduledAt` nor returns the generated ID; `scheduled_at` is reserved for retry backoff. Delay work
-outside the outbox or use a separate scheduling table, and query the outbox by business correlation
-data when you need the ID.
+outside the outbox or use a separate scheduling table; to find the row later, store correlation data
+in the payload or headers.
 
 ## Known trade-offs
 
@@ -351,14 +361,17 @@ data when you need the ID.
   `(table, route)` because claims are guarded by `FOR UPDATE SKIP LOCKED` and leases.
 - Rows are deleted on success, so there is no delivery history.
 - `PublishTimeout` is best effort; duplicate protection comes from the lease plus the `attempts` fence.
-- `WritebackTimeout` bounds writeback after cancellation; it is not part of `Lease`, so keep `Lease` above
-  `PublishTimeout + WritebackTimeout` in high-latency deployments.
+- `WritebackTimeout` bounds writeback after cancellation. The claim window covers publish plus
+  writeback, so `Validate` requires `Lease > PublishTimeout + WritebackTimeout`.
 - Dead-only queries and cleanup scan by `dead_at` without a dedicated index; run cleanup in small batches.
-- A batch holds at most `BatchSize × MaxPayload` payload bytes. With defaults that is about 13 MiB per
+- A batch holds at most `BatchSize` times `MaxPayload` payload bytes. With defaults that is about 13 MiB per
   worker, but `BatchSize=1000` can reach 65 MiB. Reduce `BatchSize`/`MaxPayload` or store large objects
   elsewhere when memory is tight.
-- `headers` is trusted as written by `Writer.Insert`; manual table edits that change its shape can make
-  `Claim` fail. The library does not validate or repair user-modified rows.
+- `headers` is trusted as written by `Writer.Insert`. A manually corrupted row (for example invalid
+  `headers` JSON) makes `Claim` fail for the whole batch, so the route stalls forever: `attempts` is
+  only incremented after a successful claim, so the bad row never reaches `MaxAttempts` or dead
+  letters. Isolate it by setting `dead_at` on that row by id. The library does not validate or repair
+  user-modified rows.
 
 ## Development and testing
 

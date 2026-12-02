@@ -31,13 +31,9 @@ type settleAction struct {
 	delay time.Duration
 }
 
-// planSettle 把逐条结果翻译成写回计划。无副作用：不碰数据库、不记日志、不看时钟。
-//
-// 除抖动外确定：每条重试消息的 delay 来自 backoff()，带 equal jitter。单测断言区间；
-// 需要完全可复现时给 planOpts.Jitter 传固定函数。
-//
-// 每条消息保留自己的错误和 attempts，写回阶段逐条执行。
-// 输出保持输入消息顺序：测试可断言、日志可复现。
+// planSettle 把逐条结果翻译成写回计划，无副作用：不碰数据库、不记日志、不看时钟。
+// 每条消息保留自己的错误与 attempts，输出保持输入顺序，便于断言与复现。
+// 除抖动外确定：delay 来自 backoff() 的 equal jitter；需要完全可复现时给 Jitter 传固定函数。
 func planSettle(msgs []*message.Message, errs []error, opts *planOpts) *settlePlan {
 	plan := &settlePlan{}
 	for i, m := range msgs {
@@ -134,19 +130,11 @@ func (d *Drainer) publish(ctx context.Context, msgs []*message.Message) []error 
 	defer cancel()
 
 	errs := safePublish(pctx, d.publisher, msgs)
-
-	failed := 0
 	for i := range msgs {
 		if errs[i] == nil {
 			continue
 		}
-		if failed < 5 {
-			d.logPublishFailure(msgs[i], errs[i])
-		}
-		failed++
-	}
-	if failed > 5 {
-		d.logger.Warn("outbox: 本轮投递失败较多，仅展示前 5 条", "table", d.cfg.Table, "failed", failed, "total", len(msgs))
+		d.logPublishFailure(msgs[i], errs[i])
 	}
 	return errs
 }
@@ -161,7 +149,7 @@ func (d *Drainer) dispatchOnce(ctx context.Context, workerID int, route string) 
 		Lease: d.cfg.Lease,
 	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("领取待投递消息失败: %w", err)
+		return 0, 0, fmt.Errorf("outbox: 领取待投递消息失败: %w", err)
 	}
 	if len(msgs) == 0 {
 		return 0, 0, nil
@@ -181,9 +169,19 @@ func (d *Drainer) dispatchOnce(ctx context.Context, workerID int, route string) 
 	return len(msgs), sent, nil
 }
 
-// applyPlan 执行计划。Delete 按批执行；RetryLater 和 DeadLetter 按消息单条执行，
-// 单条失败不影响其他消息。写回失败不会回滚已完成的投递，也不会在当前轮重试写回，
-// 后续依靠租约过期后的再次领取来恢复。
+// applyPlan 执行写回计划：Delete 按批，RetryLater 与 DeadLetter 逐条，单条失败不影响其他消息。
+// 写回失败不回滚已完成的投递，也不在当前轮重试，依靠租约过期后重新领取恢复。
+//
+// 逐条写回是刻意的，不要合并成批量 UPDATE：
+//   - 每条消息的栅栏值（Claim 时的 attempts）、退避时长（随自己的 attempts 指数增长）
+//     和 last_error 都不同，批量写只能整批一个值；
+//   - 栅栏要求 attempts 相等才生效，合并写会让"部分命中"变得不可归因，
+//     单条 0 行生效就无法区分是栅栏落空还是行已被删除；
+//   - 一条坏行会让整批 UPDATE 失败，重新引入"一条卡住一批"的停摆面。
+//
+// 代价是 N 条失败行对应 N 次 UPDATE，串行时总耗时约为单次往返的 N 倍。满批失败时这可能是
+// WritebackTimeout 的量级，超时后半批写不回去、要靠租约过期重投。调参时把
+// BatchSize / BackoffBase / WritebackTimeout 一起看：退避短的部署更容易持续产出满批失败。
 //
 // 成功即删不加栅栏；进死信只在写库成功后才打日志。
 func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int) {
@@ -191,7 +189,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// Delete 失败：消息已经投递成功，但无法确认哪些行已删除；未删除的行会在租约
 		// 到期后再次被领取，因此可能产生重复投递。本次不重试删除。
 		if n, err := d.st.Delete(ctx, d.db, plan.done); err != nil {
-			d.logStoreError(ctx, workerID, fmt.Errorf("删除已投递消息失败, ids: %v, affected: %d: %w", plan.done, n, err))
+			d.logStoreError(workerID, fmt.Errorf("删除已投递消息失败, ids: %v, affected: %d: %w", plan.done, n, err))
 		}
 	}
 
@@ -199,7 +197,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// RetryLater 失败：无法确认退避时间是否写入。attempts 已在 Claim 时自增，租约
 		// 仍在；若退避未写入，该条消息要等租约过期后才能再次领取。
 		if err := d.st.RetryLater(ctx, d.db, a.msg.Attempts, a.msg.ID, a.delay, a.err); err != nil {
-			d.logStoreError(ctx, workerID, fmt.Errorf("写回重试时间失败, id: %d: %w", a.msg.ID, err))
+			d.logStoreError(workerID, fmt.Errorf("写回重试时间失败, id: %d: %w", a.msg.ID, err))
 		}
 	}
 
@@ -208,7 +206,7 @@ func (d *Drainer) applyPlan(ctx context.Context, plan *settlePlan, workerID int)
 		// 该条消息仍在待投递集合，租约到期后会再次领取并尝试投递，直到成功或写死信成功。
 		n, err := d.st.DeadLetter(ctx, d.db, a.msg.Attempts, a.msg.ID, a.err)
 		if err != nil {
-			d.logStoreError(ctx, workerID, fmt.Errorf("标记死信失败, id: %d: %w", a.msg.ID, err))
+			d.logStoreError(workerID, fmt.Errorf("标记死信失败, id: %d: %w", a.msg.ID, err))
 			continue
 		}
 		if n == 0 {

@@ -20,7 +20,7 @@ type Config struct {
 	// Workers 是并发轮次数。0 表示默认 2；其他值必须大于等于 1。
 	Workers int
 
-	// BatchSize 是单轮领取上限。0 表示默认 200；其他值必须在 [1,1000]。
+	// BatchSize 是单轮领取上限。0 表示默认 200；其他值必须在 [1, 1000]。
 	BatchSize int
 
 	// IdleInterval 是无积压时的轮询间隔。0 表示默认 1s；其他值必须大于 0。
@@ -33,7 +33,7 @@ type Config struct {
 	// 0 表示默认 25ms；其他值必须大于 0。
 	MinRetryInterval time.Duration
 
-	// Lease 是领取后的独占时长。0 表示默认 60s；必须大于 PublishTimeout。
+	// Lease 是领取后的独占时长。0 表示默认 60s；必须大于 PublishTimeout + WritebackTimeout。
 	Lease time.Duration
 
 	// PublishTimeout 是单批投递上界，通过 ctx 传给 Publisher。0 表示默认 30s；其他值必须大于 0。
@@ -44,7 +44,7 @@ type Config struct {
 	// 写回使用脱离 Run 取消的 ctx，停机时也会尝试把在途结果落库。
 	WritebackTimeout time.Duration
 
-	// MaxAttempts 是可重试失败的最大次数，达到后进死信。0 表示默认 30；其他值必须大于等于 1。
+	// MaxAttempts 是可重试失败的最大次数，达到后进死信。0 表示默认 30；其他值必须在 [1, 1000]。
 	MaxAttempts int32
 
 	// BackoffBase 是指数退避的起点。0 表示默认 1s；其他值必须大于 0。
@@ -56,6 +56,10 @@ type Config struct {
 
 	// StoreLogInterval 是数据库错误日志的限流窗口。0 表示默认 10s，负数报错。
 	StoreLogInterval time.Duration
+
+	// PublishLogInterval 是投递失败逐条日志的限流窗口，按窗口采样。0 表示默认 10s，负数报错。
+	// 每条失败都尝试记日志，频率完全由这个窗口控制。
+	PublishLogInterval time.Duration
 }
 
 // Validate 补默认值并校验。默认值只在这里生效。
@@ -98,6 +102,9 @@ func (c *Config) Validate() error {
 	if c.StoreLogInterval == 0 {
 		c.StoreLogInterval = 10 * time.Second
 	}
+	if c.PublishLogInterval == 0 {
+		c.PublishLogInterval = 10 * time.Second
+	}
 
 	table := store.Config{Table: c.Table}
 	if err := table.Validate(); err != nil {
@@ -112,11 +119,14 @@ func (c *Config) Validate() error {
 	if c.StoreLogInterval < 0 {
 		return fmt.Errorf("outbox: Config.StoreLogInterval 不能为负, 实际 %s", c.StoreLogInterval)
 	}
+	if c.PublishLogInterval < 0 {
+		return fmt.Errorf("outbox: Config.PublishLogInterval 不能为负, 实际 %s", c.PublishLogInterval)
+	}
 	if c.Workers < 1 {
 		return fmt.Errorf("outbox: Config.Workers 必须 >= 1, 实际 %d", c.Workers)
 	}
 	if c.BatchSize < 1 || c.BatchSize > 1000 {
-		return fmt.Errorf("outbox: Config.BatchSize 必须在 [1,1000], 实际 %d", c.BatchSize)
+		return fmt.Errorf("outbox: Config.BatchSize 必须在 [1, 1000], 实际 %d", c.BatchSize)
 	}
 	if c.IdleInterval <= 0 {
 		return errors.New("outbox: Config.IdleInterval 必须 > 0")
@@ -133,11 +143,15 @@ func (c *Config) Validate() error {
 	if c.WritebackTimeout <= 0 {
 		return fmt.Errorf("outbox: Config.WritebackTimeout 必须大于 0, 实际 %s", c.WritebackTimeout)
 	}
-	if c.Lease <= c.PublishTimeout {
-		return fmt.Errorf("outbox: Config.Lease (%s) 必须大于 PublishTimeout (%s)", c.Lease, c.PublishTimeout)
+	if c.Lease <= c.PublishTimeout+c.WritebackTimeout {
+		return fmt.Errorf("outbox: Config.Lease (%s) 必须大于 PublishTimeout + WritebackTimeout (%s)",
+			c.Lease, c.PublishTimeout+c.WritebackTimeout)
 	}
 	if c.MaxAttempts < 1 {
 		return fmt.Errorf("outbox: Config.MaxAttempts 必须 >= 1, 实际 %d", c.MaxAttempts)
+	}
+	if c.MaxAttempts > 1000 {
+		return fmt.Errorf("outbox: Config.MaxAttempts 必须在 [1, 1000], 实际 %d", c.MaxAttempts)
 	}
 	if c.BackoffBase <= 0 {
 		return errors.New("outbox: Config.BackoffBase 必须 > 0")

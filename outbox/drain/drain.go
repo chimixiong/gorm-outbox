@@ -59,6 +59,8 @@ type Drainer struct {
 
 	// storeLog 是数据库错误日志的限流器，窗口由 Config.StoreLogInterval 决定。
 	storeLog *outboxlog.Limiter
+	// publishLog 是投递失败逐条日志的限流器，窗口由 Config.PublishLogInterval 决定。
+	publishLog *outboxlog.Limiter
 }
 
 // DrainerOption 配置 Drainer。
@@ -70,7 +72,7 @@ func WithSubscriber(s notify.Subscriber) DrainerOption {
 }
 
 // NewDrainer 创建投递器。cfg、db、publisher 必须非 nil；cfg 会被补齐默认值并校验。
-// 投递器按 Config.Table 自己绑定 SQL 层，不需要调用方另外传 Store。
+// 投递器按 Config.Table 自行绑定 SQL 层。
 func NewDrainer(cfg *Config, db *gorm.DB, publisher publish.Publisher, opts ...DrainerOption) (*Drainer, error) {
 	if cfg == nil {
 		return nil, errors.New("outbox: NewDrainer 的 cfg 不能为 nil")
@@ -106,13 +108,14 @@ func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publish
 	}
 
 	d := &Drainer{
-		cfg:       cfg,
-		db:        db,
-		st:        st,
-		publisher: publisher,
-		logger:    outboxlog.DefaultLogger(),
-		storeLog:  outboxlog.NewLimiter(cfg.StoreLogInterval),
-		ready:     make(chan struct{}),
+		cfg:        cfg,
+		db:         db,
+		st:         st,
+		publisher:  publisher,
+		logger:     outboxlog.DefaultLogger(),
+		storeLog:   outboxlog.NewLimiter(cfg.StoreLogInterval),
+		publishLog: outboxlog.NewLimiter(cfg.PublishLogInterval),
+		ready:      make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -235,7 +238,7 @@ func (d *Drainer) loop(ctx context.Context, id int) {
 		n, sent, err := d.dispatchOnce(ctx, id, d.cfg.Route)
 		switch {
 		case err != nil && ctx.Err() == nil:
-			d.logStoreError(ctx, id, err)
+			d.logStoreError(id, err)
 			if !d.sleepOrWake(ctx, d.cfg.ErrorInterval, id) {
 				return
 			}
@@ -304,13 +307,16 @@ func (d *Drainer) fanout(ctx context.Context, src <-chan struct{}) {
 }
 
 // logStoreError 按 Config.StoreLogInterval 限流记一条数据库错误日志。
-func (d *Drainer) logStoreError(ctx context.Context, workerID int, err error) {
+func (d *Drainer) logStoreError(workerID int, err error) {
 	if d.storeLog.Allow(time.Now()) {
 		d.logger.Error("outbox: 数据库操作失败（本轮放弃，稍后重试）", "table", d.cfg.Table, "worker", workerID, "error", err)
 	}
 }
 
-// logPublishFailure 记一条消息的投递失败日志；条数上限由 publish 每轮最多 5 条控制。
+// logPublishFailure 记一条消息的投递失败日志：每条失败都到这里，按 Config.PublishLogInterval 采样。
 func (d *Drainer) logPublishFailure(msg *message.Message, err error) {
+	if !d.publishLog.Allow(time.Now()) {
+		return
+	}
 	d.logger.Warn("outbox: 消息投递失败", "table", d.cfg.Table, "id", msg.ID, "route", msg.Route, "attempts", msg.Attempts, "error", err)
 }

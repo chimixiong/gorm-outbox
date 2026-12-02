@@ -157,7 +157,8 @@ not scan the whole table.
 ## CI
 
 `.github/workflows/ci.yml` runs on Go 1.22 and 1.24. Each job runs, in order: a dependency check that
-keeps `go-redis` and `otel` out of the core packages, `go vet ./...`, and
-`go test -race ./...` against a MySQL 8.4 service container.
+keeps `go-redis` and `otel` out of the core packages, a `gofmt -l .` check, `go vet ./...`, and
+`go test -race ./...` against MySQL 8.4 and Redis 7 service containers (Redis enables the
+`redisnotify` integration test).
 
 Versioning follows SemVer, and `CHANGELOG.md` is updated by hand for every release.

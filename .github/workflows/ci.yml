@@ -25,6 +25,15 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -39,9 +48,12 @@ jobs:
               echo "核心子包不应依赖 $bad"; exit 1
             fi
           done
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
       - name: test (unit + integration + race)
         env:
           OUTBOX_TEST_DSN: outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local
+          OUTBOX_TEST_REDIS_ADDR: 127.0.0.1:6379
         run: go test -race ./...

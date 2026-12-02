@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 )
 
+// setupTable 按测试名建一张独立 outbox 表，测试结束后删除。
 func setupTable(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
 	db := testdb.Open(t)
@@ -44,11 +45,12 @@ func migrateTable(t *testing.T, db *gorm.DB, table string) {
 	if err != nil {
 		t.Fatalf("NewStore(%q): %v", table, err)
 	}
-	if err := s.Migrate(db); err != nil {
+	if err := s.Migrate(context.Background(), db); err != nil {
 		t.Fatalf("Migrate %q: %v", table, err)
 	}
 }
 
+// countRows 统计满足条件的行数，查询失败直接让测试失败。
 func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
 	t.Helper()
 	var n int64
@@ -58,12 +60,14 @@ func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int6
 	return n
 }
 
+// newTestWriter 用给定表名构造 Writer，便于注入测试选项。
 func newTestWriter(table string, opts ...WriterOption) (*Writer, error) {
 	return NewWriter(&Config{Table: table}, opts...)
 }
 
 var errTestNotifier = errors.New("notifier failed")
 
+// captureNotifier 记录 Notify 调用次数、ctx 状态与截止时间，并可在调用时返回固定错误。
 type captureNotifier struct {
 	calls       int
 	table       string
@@ -157,6 +161,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+// fakeTx 返回只用于触发校验、不会真正执行 SQL 的句柄。
 func fakeTx() *gorm.DB {
 	// 仅用于让 Insert 在消息校验阶段提前返回；任何真正的 Create 都会在 nil *sql.Tx 上 panic。
 	var tx *sql.Tx
@@ -318,6 +323,37 @@ func TestWriterNotifyFailureIsSilent(t *testing.T) {
 	}
 }
 
+// captureLogger 记录 Warn 日志，用于断言通知失败日志的限流。
+type captureLogger struct{ warns []string }
+
+func (l *captureLogger) Debug(string, ...any) {}
+func (l *captureLogger) Info(string, ...any)  {}
+func (l *captureLogger) Error(string, ...any) {}
+func (l *captureLogger) Warn(msg string, _ ...any) {
+	l.warns = append(l.warns, msg)
+}
+
+// TestWriterNotifyLogRateLimit 验证通知失败日志按 NotifyLogInterval 限流。
+func TestWriterNotifyLogRateLimit(t *testing.T) {
+	n := &captureNotifier{err: errTestNotifier}
+	w, err := NewWriter(&Config{Table: "orders_outbox", NotifyLogInterval: time.Hour}, WithNotifier(n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := &captureLogger{}
+	w.logger = logger
+
+	w.Notify(context.Background())
+	w.Notify(context.Background())
+
+	if n.calls != 2 {
+		t.Fatalf("Notify 调用 = %d, want 2", n.calls)
+	}
+	if len(logger.warns) != 1 {
+		t.Fatalf("失败日志条数 = %d, want 1（按 NotifyLogInterval 限流）", len(logger.warns))
+	}
+}
+
 // TestWriterInsert 是集成测试：真实 MySQL 上验证事务提交/回滚、校验失败不落行，以及 scheduled_at 由 DB 默认值生成。
 func TestWriterInsert(t *testing.T) {
 	db, table := setupTable(t)
@@ -428,15 +464,16 @@ func TestWriterMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Migrate(db); err != nil {
+	ctx := context.Background()
+	if err := w.Migrate(ctx, db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(ctx, db); err != nil {
 		t.Fatalf("重复 Migrate: %v", err)
 	}
 }
 
-// TestWriterRequeue 是集成测试：死信可被重放回待投递，带租约的死信被拒绝，ctx 取消时返回错误且不通知。
+// TestWriterRequeue 是集成测试：死信可被重放，带租约的死信被拒绝，非死信 0 行生效，ctx 取消时返回错误且均不通知。
 func TestWriterRequeue(t *testing.T) {
 	db, table := setupTable(t)
 	notifier := &captureNotifier{}
@@ -483,6 +520,18 @@ func TestWriterRequeue(t *testing.T) {
 		t.Fatalf("重放后应触发 Notify, calls = %d", notifier.calls)
 	}
 
+	// 普通待投递行不是死信：0 行生效，且不应触发 Notify。
+	pending := store.Model{Route: "r", Payload: []byte("pending"), ScheduledAt: time.Now()}
+	if err := db.Table(table).Create(&pending).Error; err != nil {
+		t.Fatalf("插入待投递行: %v", err)
+	}
+	if n, err := w.Requeue(ctx, db, pending.ID); err != nil || n != 0 {
+		t.Fatalf("非死信 Requeue = %d, %v，期望 0 行且无错误", n, err)
+	}
+	if notifier.calls != 1 {
+		t.Fatalf("0 行重放不应触发 Notify, calls = %d", notifier.calls)
+	}
+
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := w.Requeue(canceled, db, ids...); err == nil {
@@ -502,14 +551,11 @@ func BenchmarkWriterInsert(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := w.Migrate(db); err != nil {
+	if err := w.Migrate(context.Background(), db); err != nil {
 		b.Fatal(err)
 	}
 	defer func() { _ = db.Migrator().DropTable(table) }()
 
-	if err != nil {
-		b.Fatal(err)
-	}
 	ctx := context.Background()
 	tx := db.Begin()
 	if tx.Error != nil {

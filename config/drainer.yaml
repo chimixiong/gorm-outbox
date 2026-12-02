@@ -20,7 +20,7 @@ ErrorInterval: 1s
 # 领到满批但有失败时的最小间隔，避免毫秒级连打，必须大于 0。
 MinRetryInterval: 25ms
 
-# 领取后的独占时长，必须大于 PublishTimeout；建议再留出 WritebackTimeout 的余量。
+# 领取后的独占时长，必须大于 PublishTimeout + WritebackTimeout。
 Lease: 60s
 
 # 单批投递上界，通过 ctx 传给 Publisher，必须大于 0；这是整批预算。
@@ -29,7 +29,7 @@ PublishTimeout: 30s
 # 单批写回上界，必须大于 0；写回使用脱离 Run 取消的独立 ctx。
 WritebackTimeout: 10s
 
-# 可重试失败的最大次数，达到后进死信，必须大于等于 1。
+# 可重试失败的最大次数，达到后进死信，必须在 [1, 1000]。
 MaxAttempts: 30
 
 # 指数退避的起点，必须大于 0。
@@ -38,8 +38,11 @@ BackoffBase: 1s
 # 指数退避的封顶，必须大于等于 BackoffBase；equal jitter 后实际等待落在 [d/2, d)。
 BackoffMax: 30s
 
-# 数据库错误日志的限流窗口，必须大于 0。
+# 数据库错误日志的限流窗口：0 表示默认 10s，负数报错。
 StoreLogInterval: 10s
+
+# 投递失败逐条日志的限流窗口：0 表示默认 10s，负数报错；每条失败都尝试记录，按窗口采样。
+PublishLogInterval: 10s
 
 # Table 由 drain.Config 自己声明，构造时调用 internal/store 校验。
 # 表名必须以 _outbox 结尾、小写字母开头，最长 64 字符。

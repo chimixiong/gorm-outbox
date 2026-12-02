@@ -63,16 +63,22 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 	return errs
 }
 
-// classify 把 franz-go 的错误分成可重试与永久失败：可重试的直接原样返回，其余包成 Permanent。
+// classify 只把明确不可重试的 Kafka 协议错误包成 Permanent，其余一律可重试。
+//
+// franz-go 的客户端哨兵（ErrClientClosed / ErrMaxBuffered / ErrRecordTimeout /
+// ErrRecordRetries / ErrAborting）、传输错误（拨号、TLS、DNS）都不是 *kerr.Error，
+// kerr.IsRetriable 对它们恒为 false；按"默认永久"处理会让 client 重启、网络抖动
+// 直接把消息烧进死信。只有 *kerr.Error 且 Retriable=false 才真的重试无意义。
+//
+// UnknownServerError 是例外：broker 内部异常或客户端不认识的新错误码，重试可能恢复，
+// 不能仅凭 Retriable=false 判死信。
 func classify(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+	var ke *kerr.Error
+	if errors.As(err, &ke) && !ke.Retriable && !errors.Is(err, kerr.UnknownServerError) {
+		return publish.Permanent(err)
 	}
-	if kerr.IsRetriable(err) {
-		return err
-	}
-	return publish.Permanent(err)
+	return err
 }

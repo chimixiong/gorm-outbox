@@ -27,7 +27,7 @@ func BenchmarkStoreClaim(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := s.Migrate(db); err != nil {
+	if err := s.Migrate(context.Background(), db); err != nil {
 		b.Fatal(err)
 	}
 	defer func() { _ = db.Migrator().DropTable(table) }()
@@ -61,6 +61,7 @@ func BenchmarkStoreClaim(b *testing.B) {
 	}
 }
 
+// testTable 按测试名生成合法的 outbox 表名。
 func testTable(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
@@ -78,6 +79,7 @@ func testTable(t *testing.T) string {
 	return "t_" + s + "_outbox"
 }
 
+// setupTable 建表并在测试结束后删除。
 func setupTable(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
 	db := testdb.Open(t)
@@ -85,13 +87,14 @@ func setupTable(t *testing.T) (*gorm.DB, string) {
 	if err := db.Migrator().DropTable(table); err != nil {
 		t.Fatalf("drop table: %v", err)
 	}
-	if err := mustStore(t, table).Migrate(db); err != nil {
+	if err := mustStore(t, table).Migrate(context.Background(), db); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Migrator().DropTable(table) })
 	return db, table
 }
 
+// insertMessages 插入测试行，并把接近当前时间的 scheduled_at 设为已到期。
 func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...Model) []int64 {
 	t.Helper()
 	var dbNow time.Time
@@ -116,6 +119,7 @@ func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...Model) []in
 	return ids
 }
 
+// absDuration 返回时长绝对值。
 func absDuration(d time.Duration) time.Duration {
 	if d < 0 {
 		return -d
@@ -123,6 +127,7 @@ func absDuration(d time.Duration) time.Duration {
 	return d
 }
 
+// countRows 统计满足条件的行数，查询失败直接让测试失败。
 func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
 	t.Helper()
 	var n int64
@@ -130,6 +135,38 @@ func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int6
 		t.Fatalf("count: %v", err)
 	}
 	return n
+}
+
+// TestStoreNilDB 验证所有接收 *gorm.DB 的方法都在 nil 句柄上返回错误，而不是解引用 panic。
+// 这是纯单测：nil 检查发生在任何数据库访问之前，不需要 DSN。
+func TestStoreNilDB(t *testing.T) {
+	s, err := NewStore(&Config{Table: "orders_outbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := s.Insert(ctx, nil, []Model{{Route: "r", Payload: []byte("x")}}); err == nil {
+		t.Error("Insert(nil tx) 应报错")
+	}
+	if _, err := s.Claim(ctx, nil, &ClaimQuery{Route: "r", Limit: 1, Lease: time.Second}); err == nil {
+		t.Error("Claim(nil db) 应报错")
+	}
+	if _, err := s.Delete(ctx, nil, []int64{1}); err == nil {
+		t.Error("Delete(nil db) 应报错")
+	}
+	if err := s.RetryLater(ctx, nil, 0, 1, time.Second, nil); err == nil {
+		t.Error("RetryLater(nil db) 应报错")
+	}
+	if _, err := s.DeadLetter(ctx, nil, 0, 1, nil); err == nil {
+		t.Error("DeadLetter(nil db) 应报错")
+	}
+	if _, err := s.Requeue(ctx, nil, []int64{1}); err == nil {
+		t.Error("Requeue(nil db) 应报错")
+	}
+	if err := s.Migrate(ctx, nil); err == nil {
+		t.Error("Migrate(nil db) 应报错")
+	}
 }
 
 // TestClaim 是集成测试：真实 MySQL 上验证 Claim 的到期、route、死信、租约边界与 attempts 加 1。
@@ -278,7 +315,7 @@ func TestRetryLaterAndFencing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if micros < 300_000 || micros > 3_000_000 {
-		t.Fatalf("退避延迟 = %dµs", micros)
+		t.Fatalf("退避延迟 = %d 微秒", micros)
 	}
 	if err := db.Table(table).Select("locked_until").Where("id = ?", ids[0]).Row().Scan(&locked); err != nil {
 		t.Fatal(err)

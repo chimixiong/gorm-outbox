@@ -32,8 +32,8 @@ config/                  Writer / Drainer 默认值参考 YAML（库不读取）
 main.go                  可选的本地可运行 demo（.gitignore 忽略，仓库中不含）
 ```
 
-依赖方向是单向的：`write`/`drain` → `internal/store`、`message`、`publish`、`notify`、`log`；
-`publish`/`store` → `message`；`message`、`log`、`notify` 是叶子。不要制造反向依赖。
+依赖方向是单向的：`write`/`drain` 依赖 `internal/store`、`message`、`publish`、`notify`、`log`；
+`publish`/`store` 依赖 `message`；`message`、`log`、`notify` 是叶子。不要制造反向依赖。
 
 ## 构建与测试
 
@@ -91,6 +91,7 @@ go test -race ./...
   `Model`/`ModelColumn` 同步；补集成测试。不要手写第二份 DDL。
 - **新增核心依赖**：先证明标准库/GORM 做不到；核心包不能引入 `contrib` 的客户端；同步 CI 依赖检查。
 - **注释用中文**，错误信息统一 `outbox: ` 前缀；README/CHANGELOG 保持中英两版内容对应。
+- **文档简洁、准确，与实现一致**：除代码、SQL 与命令行片段外，不使用箭头、长破折号、乘号、约等号等特殊符号或 emoji；中英两版内容逐条对应。
 - **测试**：单测不连数据库；集成测试用 `testdb` 环境变量门控；表驱动、断言可复现行为。
   不要为了通过而删测试或放宽断言。
 - 新增 Publisher 适配器优先放 `examples/`；可复用、与核心语义相关的观测/唤醒实现放 `contrib/`。
@@ -100,6 +101,7 @@ go test -race ./...
 - `gofmt` + `go vet` 必须干净；标准库优先，避免新依赖。
 - 错误用 `%w` 包装，带上下文（表名、id、attempts）；库代码不 `log.Fatal`、不吞错误。
 - 导出符号必须有注释，说明契约与副作用；并发安全的类型在注释里写清。
+- 注释简洁、准确，与实现一致；只使用中文标点，不出现箭头、长破折号、乘号、约等号等特殊符号或 emoji。
 - 高频日志必须走 `log.Limiter` 或调用方限流；不要在热路径构造大对象。
 
 ## 常见任务入口

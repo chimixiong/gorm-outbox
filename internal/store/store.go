@@ -36,10 +36,13 @@ func NewStore(cfg *Config) (*Store, error) {
 
 // Insert 在调用方的事务里批量插入消息行，返回 error 由调用方决定提交还是回滚。
 //
-// db 必须是正在进行中的事务句柄：库不做运行时检查，原子性由调用方与事务边界保证。
-// scheduled_at 不写入，由数据库默认值 CURRENT_TIMESTAMP(3) 生成首投时间。
-// 只做 SQL，不做校验：Route/Payload/Headers 的合法性是写侧策略，在 write 侧。
+// tx 必须是进行中的事务句柄，库不检查它是否真在事务里，由调用方保证。
+// scheduled_at 由列默认值 CURRENT_TIMESTAMP(3) 生成。本层只做 SQL 不做校验，
+// Route/Payload/Headers 的合法性在 write 侧。
 func (s *Store) Insert(ctx context.Context, tx *gorm.DB, models []Model) error {
+	if tx == nil {
+		return errors.New("outbox: Insert 的 tx 不能为 nil")
+	}
 	if len(models) == 0 {
 		return nil
 	}
@@ -55,24 +58,27 @@ type ClaimQuery struct {
 	Route string
 	// Limit 是单次领取的最大行数，必须大于 0；Drainer 侧使用 Config.BatchSize。
 	Limit int
-	// Lease 是领取后的独占时长，必须大于 0；Drainer 还要求它大于 PublishTimeout。
+	// Lease 是领取后的独占时长，必须大于 0；Drainer 还要求它大于 PublishTimeout + WritebackTimeout。
 	Lease time.Duration
 }
 
 // Claim 领取一批待投递消息：一个短事务里选行并打租约，然后立刻提交。
 //
-// 领取顺序未定义：实际顺序通常随 idx_outbox_claim 的索引序（近似先到期先领），
-// 但这是优化器计划的结果，不是承诺；小表或计划变化时可能按主键序，多实例并发时更无顺序可言。
-// 不要加 ORDER BY：实测 MySQL 8.4 下 ORDER BY scheduled_at 即触发 filesort，
-// filesort 会让 FOR UPDATE SKIP LOCKED 锁住全部匹配行而不是读满 LIMIT 即停，
-// 破坏多实例协作。需要顺序时在消费端用 Message.ID 重组。
+// 领取顺序未定义：通常随 idx_outbox_claim 的索引序（近似先到期先领），但那是优化器计划，
+// 不是承诺；小表、计划变化或多实例并发时都无顺序保证。
+// 不要加 ORDER BY：实测 MySQL 8.4 下 ORDER BY scheduled_at 会触发 filesort，
+// 使 FOR UPDATE SKIP LOCKED 锁住全部匹配行而不是读满 LIMIT 即停，破坏多实例协作。
+// 需要顺序时在消费端用 Message.ID 重组。
 //
 // 副作用：attempts 在领取时自增（崩溃也计数），返回的 Message.Attempts 已含本次，
-// 同时作为 applyPlan 写回的 fencing token。
+// 同时作为写回的 fencing token。
 //
-// headers 由 GORM serializer 反序列化。这里假设表只由本库写入；用户自行改表导致的
-// 非预期结构会直接返回错误，由用户自行处理。
+// headers 由 GORM serializer 反序列化。这里假定表只由本库写入；用户改表导致的
+// 非预期结构会直接返回错误，由用户处理。
 func (s *Store) Claim(ctx context.Context, db *gorm.DB, q *ClaimQuery) ([]*message.Message, error) {
+	if db == nil {
+		return nil, errors.New("outbox: Claim 的 db 不能为 nil")
+	}
 	if q == nil {
 		return nil, errors.New("outbox: ClaimQuery 不能为 nil")
 	}
@@ -139,6 +145,9 @@ func (s *Store) Claim(ctx context.Context, db *gorm.DB, q *ClaimQuery) ([]*messa
 // Delete 删除已成功投递的行，返回影响行数。
 // 不加 attempts 栅栏：删除是幂等的，重复执行无副作用。
 func (s *Store) Delete(ctx context.Context, db *gorm.DB, ids []int64) (int64, error) {
+	if db == nil {
+		return 0, errors.New("outbox: Delete 的 db 不能为 nil")
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -151,6 +160,9 @@ func (s *Store) Delete(ctx context.Context, db *gorm.DB, ids []int64) (int64, er
 // fencing：UPDATE 带 attempts 相等条件。租约被抢占后 attempts 已被新领取者加 1，
 // 过期的写回自然 0 行生效。cause 写进 last_error，超长由本层按字符截断。
 func (s *Store) RetryLater(ctx context.Context, db *gorm.DB, attempts int32, id int64, delay time.Duration, cause error) error {
+	if db == nil {
+		return errors.New("outbox: RetryLater 的 db 不能为 nil")
+	}
 	return db.WithContext(ctx).Table(s.quoted).
 		Where(clause.Eq{Column: clause.Column{Name: ModelColumn.ID}, Value: id}).
 		Where(clause.Eq{Column: clause.Column{Name: ModelColumn.Attempts}, Value: attempts}).
@@ -166,6 +178,9 @@ func (s *Store) RetryLater(ctx context.Context, db *gorm.DB, attempts int32, id 
 // 同样带 attempts 相等条件作为栅栏；返回受影响行数，0 表示栅栏未命中或行不存在。
 // cause 写进 last_error，超长由本层按字符截断。
 func (s *Store) DeadLetter(ctx context.Context, db *gorm.DB, attempts int32, id int64, cause error) (int64, error) {
+	if db == nil {
+		return 0, errors.New("outbox: DeadLetter 的 db 不能为 nil")
+	}
 	res := db.WithContext(ctx).Table(s.quoted).
 		Where(clause.Eq{Column: clause.Column{Name: ModelColumn.ID}, Value: id}).
 		Where(clause.Eq{Column: clause.Column{Name: ModelColumn.Attempts}, Value: attempts}).
@@ -179,10 +194,12 @@ func (s *Store) DeadLetter(ctx context.Context, db *gorm.DB, attempts int32, id 
 	return res.RowsAffected, res.Error
 }
 
-// Requeue 把死信放回待投递：清 dead_at/attempts/last_error，把 scheduled_at 拉回 NOW(3)。
-// 只对 locked_until IS NULL 的死信行生效：DeadLetter 会清租约，
-// 因此正常死信一定满足；非 NULL 说明数据异常或仍有在途处理，拒绝重放。
+// Requeue 把死信放回待投递：清 dead_at、attempts、last_error，把 scheduled_at 拉回 NOW(3)。
+// 只对 locked_until IS NULL 的死信行生效；非 NULL 说明数据异常或仍有在途处理，拒绝重放。
 func (s *Store) Requeue(ctx context.Context, db *gorm.DB, ids []int64) (int64, error) {
+	if db == nil {
+		return 0, errors.New("outbox: Requeue 的 db 不能为 nil")
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}

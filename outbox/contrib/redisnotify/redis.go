@@ -76,7 +76,7 @@ func WithChannelPrefix(p string) Option { return func(s *settings) { s.prefix = 
 // WithMinGap 设置同一张表的最小发布间隔，默认 20ms。
 func WithMinGap(d time.Duration) Option { return func(s *settings) { s.minGap = d } }
 
-// WithPublishTimeout 设置单次 PUBLISH 超时，默认 200ms。
+// WithPublishTimeout 设置单次 PUBLISH 超时，默认 200ms；0 表示默认，负数报错。
 func WithPublishTimeout(d time.Duration) Option { return func(s *settings) { s.publishTimeout = d } }
 
 // WithQueueSize 设置待发布缓冲区容量，默认 1024；0 表示默认，负数报错。
@@ -86,10 +86,16 @@ func WithQueueSize(size int) Option { return func(s *settings) { s.queueSize = s
 func WithWarnLogInterval(d time.Duration) Option { return func(s *settings) { s.warnWindow = d } }
 
 // WithLogger 设置日志实现，默认取 outbox/log 的全局默认。
-func WithLogger(l outboxlog.Logger) Option { return func(s *settings) { s.logger = l } }
+func WithLogger(l outboxlog.Logger) Option {
+	return func(s *settings) {
+		if l != nil {
+			s.logger = l
+		}
+	}
+}
 
 // New 基于 Redis pub/sub 构造 Notifier；调用方负责 Close。client 不能为 nil，
-// WithQueueSize / WithWarnLogInterval 传负数时返回 error。
+// WithPublishTimeout / WithQueueSize / WithWarnLogInterval 传负数时返回 error。
 func New(client redis.UniversalClient, opts ...Option) (*Notifier, error) {
 	if client == nil {
 		return nil, errors.New("outbox: redisnotify.New 的 client 不能为 nil")
@@ -104,6 +110,12 @@ func New(client redis.UniversalClient, opts ...Option) (*Notifier, error) {
 	}
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.publishTimeout < 0 {
+		return nil, fmt.Errorf("outbox: WithPublishTimeout 不能为负, 实际 %s", cfg.publishTimeout)
+	}
+	if cfg.publishTimeout == 0 {
+		cfg.publishTimeout = 200 * time.Millisecond
 	}
 	if cfg.queueSize < 0 {
 		return nil, fmt.Errorf("outbox: WithQueueSize 不能为负, 实际 %d", cfg.queueSize)

@@ -22,11 +22,9 @@ func init() {
 //
 // 注意：这里的 tag 含 MySQL 物理类型（type:blob / type:json），本库只支持 MySQL。
 //
-// 表名不在模型上固定：建表与读写都通过 db.Table(实际表名) 覆盖，
-// 表名由 NewStore 统一校验。
-//
-// TableName 返回 "outbox" 是故意的绊线：万一某处漏了 .Table()，
-// 会立刻报 table outbox doesn't exist，而不是悄悄写到一张没人投递的表里。
+// 表名不固定在模型上：建表与读写都用 db.Table(实际表名) 覆盖，由 NewStore 统一校验。
+// TableName 返回 "outbox" 是故意的绊线：漏了 .Table() 会立刻报 table outbox doesn't exist，
+// 而不是悄悄写到一张没人投递的表里。
 type Model struct {
 	// ID 是自增主键，消费端可用于去重或重组顺序。
 	ID int64 `gorm:"not null;primarykey;autoIncrement;comment:消息 ID"`

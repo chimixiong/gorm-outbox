@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// fakeStore 是可注入结果的 storeAPI 实现。
 type fakeStore struct {
 	mu     sync.Mutex
 	msgs   []*message.Message
@@ -37,6 +38,7 @@ type fakeStore struct {
 	deleteCtxErr error
 }
 
+// fakeRetry 记录一次 RetryLater 的参数，便于断言逐条写回。
 type fakeRetry struct {
 	attempts int32
 	ids      []int64
@@ -44,6 +46,7 @@ type fakeRetry struct {
 	cause    error
 }
 
+// fakeDead 记录一次 DeadLetter 的参数，便于断言逐条写回。
 type fakeDead struct {
 	attempts int32
 	ids      []int64
@@ -102,22 +105,25 @@ func (f *fakeStore) DeadLetter(_ context.Context, _ *gorm.DB, attempts int32, id
 	return 1, nil
 }
 
+// drainerCfg 返回一份缩短等待时间的测试配置。
 func drainerCfg(table string) *Config {
 	return &Config{
-		Table:          table,
-		Route:          "r",
-		Workers:        1,
-		BatchSize:      10,
-		IdleInterval:   10 * time.Millisecond,
-		ErrorInterval:  10 * time.Millisecond,
-		Lease:          2 * time.Second,
-		PublishTimeout: time.Second,
-		MaxAttempts:    3,
-		BackoffBase:    time.Second,
-		BackoffMax:     time.Minute,
+		Table:            table,
+		Route:            "r",
+		Workers:          1,
+		BatchSize:        10,
+		IdleInterval:     10 * time.Millisecond,
+		ErrorInterval:    10 * time.Millisecond,
+		Lease:            2 * time.Second,
+		PublishTimeout:   time.Second,
+		WritebackTimeout: 500 * time.Millisecond,
+		MaxAttempts:      3,
+		BackoffBase:      time.Second,
+		BackoffMax:       time.Minute,
 	}
 }
 
+// setupTable 按测试名建一张独立 outbox 表，测试结束后删除。
 func setupTable(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
 	db := testdb.Open(t)
@@ -140,6 +146,7 @@ func setupTable(t *testing.T) (*gorm.DB, string) {
 	return db, table
 }
 
+// insertMessages 插入测试行，并把接近当前时间的 scheduled_at 设为已到期。
 func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...obstore.Model) []int64 {
 	t.Helper()
 	var dbNow time.Time
@@ -162,6 +169,7 @@ func insertMessages(t *testing.T, db *gorm.DB, table string, rows ...obstore.Mod
 	return ids
 }
 
+// absDuration 返回时长绝对值。
 func absDuration(d time.Duration) time.Duration {
 	if d < 0 {
 		return -d
@@ -176,11 +184,12 @@ func migrateTable(t *testing.T, db *gorm.DB, table string) {
 	if err != nil {
 		t.Fatalf("NewStore(%q): %v", table, err)
 	}
-	if err := s.Migrate(db); err != nil {
+	if err := s.Migrate(context.Background(), db); err != nil {
 		t.Fatalf("Migrate %q: %v", table, err)
 	}
 }
 
+// countRows 统计满足条件的行数，查询失败直接让测试失败。
 func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
 	t.Helper()
 	var n int64
@@ -190,6 +199,7 @@ func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int6
 	return n
 }
 
+// drainerDialector 是只提供方言名的空方言，用于构造期测试。
 type drainerDialector struct{ name string }
 
 func (d drainerDialector) Name() string                                 { return d.name }
@@ -201,6 +211,7 @@ func (drainerDialector) BindVarTo(clause.Writer, *gorm.Statement, any)  {}
 func (drainerDialector) QuoteTo(clause.Writer, string)                  {}
 func (drainerDialector) Explain(sql string, vars ...any) string         { return sql }
 
+// recordingLogger 记录日志调用，用于断言日志级别与消息。
 type recordingLogger struct{ calls []string }
 
 func (d *recordingLogger) Debug(msg string, args ...any) { d.calls = append(d.calls, "debug:"+msg) }
@@ -208,6 +219,7 @@ func (d *recordingLogger) Info(msg string, args ...any)  { d.calls = append(d.ca
 func (d *recordingLogger) Warn(msg string, args ...any)  { d.calls = append(d.calls, "warn:"+msg) }
 func (d *recordingLogger) Error(msg string, args ...any) { d.calls = append(d.calls, "error:"+msg) }
 
+// drainerTestDB 返回带 mysql 方言名的空连接，用于构造期校验测试。
 func drainerTestDB() *gorm.DB {
 	return &gorm.DB{Config: &gorm.Config{Dialector: drainerDialector{name: "mysql"}}}
 }
@@ -558,6 +570,21 @@ func TestFakeStoreRunOnceEmpty(t *testing.T) {
 	n, err := d.RunOnce(context.Background())
 	if err != nil || n != 0 {
 		t.Fatalf("RunOnce = %d, %v", n, err)
+	}
+}
+
+// TestRunOnceUsesConfigRoute 验证 RunOnce 使用 Config.Route。
+func TestRunOnceUsesConfigRoute(t *testing.T) {
+	store := &fakeStore{}
+	d, err := newDrainer(drainerCfg("orders_outbox"), nil, store, publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.lastClaim == nil || store.lastClaim.Route != "r" {
+		t.Fatalf("Claim route = %+v, want r", store.lastClaim)
 	}
 }
 
@@ -920,6 +947,7 @@ func TestDrainerFanoutStopsOnClosedSource(t *testing.T) {
 	}
 }
 
+// waitForClaims 等待 fakeStore 的 Claim 次数达到 want，超时则失败。
 func waitForClaims(t *testing.T, store *fakeStore, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

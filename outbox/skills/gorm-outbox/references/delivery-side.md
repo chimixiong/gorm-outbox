@@ -14,7 +14,7 @@ d, err := drain.NewDrainer(&drain.Config{
 - `cfg`、`db`、`publisher` 都不能为 nil；`cfg` 会被补默认值并校验。
 - `db` 必须是 MySQL；库不做 dialector 预检，非 MySQL 连接在真正执行 MySQL 专用语句时报错。
 - Drainer 按 `Config.Table` 自建 SQL 层，调用方不需要、也不能构造 `internal/store`。
-- `Route` 必填，≤ 128 字符；一个 Drainer 只领取一个 route。
+- `Route` 必填，不超过 128 字符；一个 Drainer 只领取一个 route。
 - 一个进程可以跑多个 Drainer（不同 route 或不同表），各自 `Run` 在一个 goroutine 里。
 
 ## Config
@@ -22,19 +22,20 @@ d, err := drain.NewDrainer(&drain.Config{
 | 字段 | 默认 | 约束/说明 |
 | --- | --- | --- |
 | `Table` | 无 | 必填，`^[a-z][a-z0-9_]{0,63}$` 且以 `_outbox` 结尾 |
-| `Route` | 无 | 必填，≤ 128 字符；与消息逐字相等 |
+| `Route` | 无 | 必填，不超过 128 字符；与消息逐字相等 |
 | `Workers` | 2 | `>= 1`，并发轮次数 |
 | `BatchSize` | 200 | `[1, 1000]`，单轮领取上限 |
 | `IdleInterval` | 1s | `> 0`，无积压时的轮询间隔 |
 | `ErrorInterval` | 1s | `> 0`，领取失败后的退避 |
 | `MinRetryInterval` | 25ms | `> 0`，满批但有失败时的最小间隔 |
-| `Lease` | 60s | 必须 `> PublishTimeout`；建议再留出 `WritebackTimeout` 余量 |
+| `Lease` | 60s | 必须 `> PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | `> 0`，单批投递 ctx 截止（整批预算） |
 | `WritebackTimeout` | 10s | `> 0`，单批写回预算；脱离 Run 取消 |
-| `MaxAttempts` | 30 | `>= 1`，达到后进死信 |
+| `MaxAttempts` | 30 | `[1, 1000]`，达到后进死信 |
 | `BackoffBase` | 1s | `> 0` |
 | `BackoffMax` | 30s | `>= BackoffBase` |
-| `StoreLogInterval` | 10s | `> 0`，数据库错误日志限流窗口 |
+| `StoreLogInterval` | 10s | 0 表示默认 10s、负数报错；数据库错误日志限流窗口 |
+| `PublishLogInterval` | 10s | 0 表示默认 10s、负数报错；每条投递失败都尝试记日志，按窗口采样 |
 
 零值取默认，负数报错。`Validate` 在 `NewDrainer` 内再跑一次，字面量构造绕不过校验。
 
@@ -101,10 +102,19 @@ for _, route := range routes {
 - 退避是指数 + equal jitter：`base, 2*base, 4*base ...` 封顶 `BackoffMax`，实际等待落在 `[d/2, d)`。
 - 写回带 `attempts` 栅栏：租约被别的实例抢走后，旧写回自然 0 行生效。
 - 可重试失败与死信逐条写回；单条 attempts 栅栏未命中或写回失败不影响同批其他消息。
+- 逐条写回是刻意设计，不要合并成批量 UPDATE：每条消息的栅栏值（领取时的 `attempts`）、退避时长
+  （随自己的 `attempts` 指数增长）和 `last_error` 都不同；合并写会让"部分命中"无法归因（分不清是栅栏
+  落空还是行已删除），还会因一条坏行整批失败，重新引入"一条卡住一批"的停摆面。代价是 N 条失败行
+  = N 次 UPDATE，满批失败时总耗时可能逼近 `WritebackTimeout`，需要连带调小 `BatchSize`。
+- 停机时 ctx 取消被当作可重试失败：批次剩余消息返回 `context.Context` 错误，于是走 `RetryLater`，
+  `attempts` 加 1 且 `scheduled_at` 推后一个退避。这是预期行为（这些消息确实没被确认投递），
+  但频繁滚动重启会更快逼近 `MaxAttempts`，`last_error` 会记 `context canceled`。
 - 写回失败不回滚已完成的投递，也不在本轮重试写回；只按 `StoreLogInterval` 记错误日志，等租约过期后重新领取。
   "投递成功但删除失败"会产生重复投递，这是 at-least-once 的预期。
 - Claim 时 `attempts` 自增，进程崩溃也算一次；滚动发布通常只消耗几次，崩溃循环会快速推高 attempts。
-- `headers` 假定由本库写入；用户自行改表导致结构变化时 `Claim` 直接报错，库不校验也不修复。
+- `headers` 假定由本库写入。用户自行改表产生的坏行（例如 `headers` 不是合法 JSON）会让该表整个
+  `Claim` 批次失败：`attempts` 不自增，坏行到不了 `MaxAttempts`，该 route 永久停摆且不会自动
+  进死信。库不校验也不修复；按 id 把该行 `dead_at` 置位隔离，定位与隔离见 `gorm-outbox-ops` skill。
 
 ## Publisher 结果的防御
 
@@ -154,10 +164,10 @@ defer rn.Close() // 等 Writer/Drainer 都停止后再关
 | --- | --- |
 | 延迟底线是 `IdleInterval` | 接 `notify` / `redisnotify`；或调小 `IdleInterval`（更费 DB） |
 | 吞吐不足且 Publisher 能并发 | 提高 `Workers` / `BatchSize`，先确认下游能承受 |
-| 单批内存过高 | `BatchSize × MaxPayload` 决定峰值；调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
+| 单批内存过高 | `BatchSize` 乘 `MaxPayload` 决定峰值；调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
 | 下游偶发超时导致大量重复 | 提高 `PublishTimeout` 时同步提高 `Lease`；降低批次大小 |
 | 重试太密/太吵 | 提高 `BackoffBase`、`BackoffMax`；检查 Publisher 是否把永久错误当可重试 |
 | 重启就产生死信 | 先稳定进程；必要时临时提高 `MaxAttempts`，再 `Requeue` |
 
 `PublishTimeout` 只是尽力而为：真正的重复防护是租约 + attempts 栅栏。`Lease` 必须严格大于
-`PublishTimeout`，否则配置校验失败；留出写回余量更稳（例如 30s 投递 + 10s 写回配 60s 租约）。
+`PublishTimeout + WritebackTimeout`，否则配置校验失败（例如 30s 投递 + 10s 写回配 60s 租约）。

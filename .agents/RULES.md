@@ -72,7 +72,7 @@
 ## 六、文档同步
 
 26. **公开 API、配置默认值、表结构、语义变更必须同步**：
-    `README.md` ↔ `README.zh-CN.md`、`CHANGELOG.md` ↔ `CHANGELOG_zh-CN.md`、
+    `README.md` 与 `README.zh-CN.md`、`CHANGELOG.md` 与 `CHANGELOG_zh-CN.md`、
     `config/writer.yaml` / `config/drainer.yaml`，以及 `outbox/skills/` 下受影响的 skill。
     两版文档内容必须对应，不能只改英文或只改中文。
 27. **`outbox/skills/` 是给用户 AI 的使用说明，不是随笔**。API 改名、签名变化、默认值变化、

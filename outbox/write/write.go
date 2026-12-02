@@ -39,9 +39,8 @@ func WithNotifier(n notify.Notifier) WriterOption {
 	return func(w *Writer) { w.notifier = n }
 }
 
-// NewWriter 创建写入器。cfg 不能为 nil，会被补齐默认值并校验；非法配置直接返回 error。
-// 构造后 Writer 直接持有该指针，调用方不应再修改 cfg。
-// opts 只放依赖注入（WithNotifier），不放普通配置项。
+// NewWriter 创建写入器。cfg 会被补齐默认值并校验，nil 或非法配置返回 error；
+// 构造后 Writer 直接持有该指针，调用方不得再修改。opts 只用于依赖注入（WithNotifier）。
 func NewWriter(cfg *Config, opts ...WriterOption) (*Writer, error) {
 	if cfg == nil {
 		return nil, errors.New("outbox: NewWriter 的 cfg 不能为 nil")
@@ -68,10 +67,10 @@ func NewWriter(cfg *Config, opts ...WriterOption) (*Writer, error) {
 
 // Migrate 创建本表或补齐缺失结构，可重复执行。
 //
-// 并发提示：AutoMigrate 不是并发安全的，本库也不提供迁移锁，因此必须由发布任务、
-// 迁移 job 或单实例启动路径调用，不能让每个实例都跑。
-func (w *Writer) Migrate(db *gorm.DB) error {
-	return w.st.Migrate(db)
+// AutoMigrate 不是并发安全的，本库不提供迁移锁；必须由发布任务、迁移 job 或
+// 单实例启动路径调用，不能让每个实例都跑。
+func (w *Writer) Migrate(ctx context.Context, db *gorm.DB) error {
+	return w.st.Migrate(ctx, db)
 }
 
 // Requeue 把死信放回待投递：清 dead_at、attempts 与 last_error，scheduled_at 回到当前时间。
@@ -91,8 +90,9 @@ func (w *Writer) Requeue(ctx context.Context, db *gorm.DB, ids ...int64) (int64,
 
 // Insert 在 tx 里插入一条或多条消息。
 //
-// tx 必须是正在进行中的事务句柄；库不做运行时检查，由调用方保证。
-// scheduled_at 不写入，由数据库默认值 CURRENT_TIMESTAMP(3) 生成；本方法不返回生成的 ID。
+// tx 必须是进行中的事务句柄：nil 会被拒绝，但库不检查它是否真在事务里；传普通 db
+// 不报错，只会写出幽灵消息，原子性由调用方保证。scheduled_at 由列默认值
+// CURRENT_TIMESTAMP(3) 生成；本方法不返回生成的 ID。
 func (w *Writer) Insert(ctx context.Context, tx *gorm.DB, msgs ...*message.Message) error {
 	if len(msgs) == 0 {
 		return nil

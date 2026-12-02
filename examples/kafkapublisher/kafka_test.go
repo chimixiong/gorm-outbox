@@ -95,7 +95,8 @@ func TestPublishAttributionAndHeaders(t *testing.T) {
 	}
 }
 
-// TestClassify 验证可重试与永久失败的分类：ctx 错误和 Kafka 可重试错误保持可重试，其余包成 Permanent。
+// TestClassify 验证只有明确不可重试的 Kafka 协议错误才是永久失败；
+// context、franz-go 客户端哨兵、传输错误与可重试 broker 错误都保持可重试。
 func TestClassify(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -107,7 +108,13 @@ func TestClassify(t *testing.T) {
 		{"context deadline", context.DeadlineExceeded, false},
 		{"retriable kafka", kerr.RequestTimedOut, false},
 		{"permanent kafka", kerr.InvalidTopicException, true},
-		{"plain error", errors.New("boom"), true},
+		{"unknown server error", kerr.UnknownServerError, false},
+		{"plain transport error", errors.New("unable to dial: connection refused"), false},
+		{"client closed", kgo.ErrClientClosed, false},
+		{"max buffered", kgo.ErrMaxBuffered, false},
+		{"record timeout", kgo.ErrRecordTimeout, false},
+		{"record retries", kgo.ErrRecordRetries, false},
+		{"aborting", kgo.ErrAborting, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

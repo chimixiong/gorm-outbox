@@ -35,12 +35,14 @@ func (p *Publisher) publishOne(ctx context.Context, m *message.Message) error {
 }
 ```
 
-`publish.PublishEach` 保证等长、下标对应，并把单条 panic 转成该条的错误。适合 HTTP、本地 handler、
-每次调用只能发一条的 SDK。批量下游不要用它逐条打网络，应该实现真正的批量 + 归因。
+`publish.PublishEach` 保证等长、下标对应，并把单条 panic 转成该条的错误。每条调用前检查 ctx：
+ctx 已结束就不再调用 fn，剩余项统一返回 `ctx.Err()`（可重试）。它无法打断已经卡在单条调用里的
+请求，所以 `fn` 仍必须自己响应 ctx。适合 HTTP、本地 handler、每次调用只能发一条的 SDK。
+批量下游不要用它逐条打网络，应该实现真正的批量 + 归因。
 
 ## 并发/批量归因模板
 
-以 franz-go 为例：逐条异步 Produce，用下标捕获结果，等全部回执再返回。其他异步 SDK 同理——
+以 franz-go 为例：逐条异步 Produce，用下标捕获结果，等全部回执再返回。其他异步 SDK 同理：
 回调里写回自己的下标，`Wait` 到全部完成，不能"发出去就返回 nil"。
 
 ```go
@@ -85,7 +87,7 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 | 下游 | 可重试 | 永久 |
 | --- | --- | --- |
 | HTTP | 网络错误、5xx、408、425、429 | 其余 4xx（400/401/403/404/409/422 等） |
-| Kafka | `kerr.IsRetriable(err)`、context 取消/超时 | 其余 broker 错误（topic 不存在、消息过大、鉴权失败） |
+| Kafka | context 取消/超时、`ErrClientClosed`/`ErrMaxBuffered`/`ErrRecordTimeout`/`ErrRecordRetries`/`ErrAborting`、传输错误、`Retriable=true` 的 broker 错误、`UnknownServerError` | `*kerr.Error` 且 `Retriable=false`（topic 非法、消息过大、鉴权失败） |
 | 本地 handler | handler 返回的普通 error | `publish.Permanent(err)` 包装的 error |
 | 数据库/API | 超时、连接失败、5xx、限流 | 约束冲突、字段非法、目标不存在、鉴权失败 |
 
@@ -128,22 +130,26 @@ func (p *Publisher) publishOne(ctx context.Context, m *message.Message) error {
 }
 ```
 
-Kafka（franz-go）的分类：
+Kafka（franz-go）的分类：**只把 `*kerr.Error` 且 `Retriable=false` 判永久，`UnknownServerError` 例外**。
 
 ```go
 func classify(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+	var ke *kerr.Error
+	if errors.As(err, &ke) && !ke.Retriable && !errors.Is(err, kerr.UnknownServerError) {
+		return publish.Permanent(err)
 	}
-	if kerr.IsRetriable(err) {
-		return err
-	}
-	return publish.Permanent(err)
+	return err
 }
 ```
+
+不要写成"`kerr.IsRetriable` 为假就 `Permanent`"：`ErrClientClosed`、`ErrMaxBuffered`、
+`ErrRecordTimeout`、`ErrRecordRetries`、`ErrAborting` 以及拨号/TLS/DNS 等传输错误都不是
+`*kerr.Error`，`kerr.IsRetriable` 对它们恒为 false，会被误判成死信。
+`kerr.UnknownServerError` 的 `Retriable` 也是 false，但它表示 broker 内部异常或客户端不认识的
+新错误码（`kerr.ErrorForCode` 对未知码也返回它），重试可能恢复，所以单独放行。
 
 本地 handler：
 
