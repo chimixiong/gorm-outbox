@@ -151,7 +151,8 @@ not scan the whole table.
 
 `.github/workflows/ci.yml` runs on Go 1.26 and 1.27. Each job runs, in order: a dependency check that
 keeps `go-redis`, `otel`, `prometheus` and Kafka clients out of the core packages, a `gofmt -l .`
-check, `go vet ./...`, and `go test -race ./...` against a MySQL 8.4 service container. Locally,
+check, `go build ./...`, `go vet ./...`, and `go test -race -count=1 ./...` against a MySQL 8.4
+service container. Locally,
 `make check` runs the same build/format/test checks plus `golangci-lint` (which includes `govet`)
 and `govulncheck`.
 

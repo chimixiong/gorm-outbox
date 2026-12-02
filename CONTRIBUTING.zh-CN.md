@@ -139,8 +139,9 @@ Claim 使用 `(route, dead_at, scheduled_at)` 索引。修改 Claim 查询后，
 ## CI
 
 `.github/workflows/ci.yml` 在 Go 1.26 与 1.27 上运行。每个 job 依次执行：检查核心包没有引入
-`go-redis`、`otel`、`prometheus` 或 Kafka 客户端，运行 `gofmt -l .`、`go vet ./...`，并在
-MySQL 8.4 service container 上运行 `go test -race ./...`。本地 `make check` 会运行相同的构建、
+`go-redis`、`otel`、`prometheus` 或 Kafka 客户端，运行 `gofmt -l .`、`go build ./...`、
+`go vet ./...`，并在 MySQL 8.4 service container 上运行 `go test -race -count=1 ./...`。
+本地 `make check` 会运行相同的构建、
 格式与测试检查，并额外运行 `golangci-lint`（含 `govet`）与 `govulncheck`。
 
 版本号遵循 SemVer，每次发布都由人工更新 `CHANGELOG.md` 与 `CHANGELOG_zh-CN.md`。

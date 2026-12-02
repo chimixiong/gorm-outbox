@@ -51,9 +51,9 @@ make test-integration
 ```
 
 - `internal/testdb.Open` 负责按环境变量跳过。
-- `make lint` 跑 `golangci-lint`，`make vuln` 跑 `govulncheck`；CI 跑 `go vet ./...` 和
-  `go test -race ./...`，并检查核心包依赖图里不含 `go-redis`、`otel`、`prometheus`、Kafka 客户端。
-  改动包布局时同步更新 `.github/workflows/ci.yml` 里的核心包列表。
+- `make lint` 跑 `golangci-lint`，`make vuln` 跑 `govulncheck`；CI 跑 gofmt、`go build ./...`、
+  `go vet ./...` 和 `go test -race -count=1 ./...`，并检查核心包依赖图里不含 `go-redis`、`otel`、
+  `prometheus`、Kafka 客户端。改动包布局时同步更新 `.github/workflows/ci.yml` 里的核心包列表。
 - 基准（需要 `OUTBOX_TEST_DSN`）：`make bench`。
 
 ## 架构不变量
