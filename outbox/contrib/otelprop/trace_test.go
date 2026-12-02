@@ -67,14 +67,66 @@ func TestEachAndInvalidHeaders(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"00-too-short",
-		"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"0g-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		"00-xyz-00f067aa0ba902b7-01",
 		"00-4bf92f3577b34da6a3ce929d0e0e4736-xyz-01",
-		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz",
 	} {
 		ctx := ContextWithHeaders(context.Background(), []message.Header{{Key: "traceparent", Value: bad}})
 		if trace.SpanContextFromContext(ctx).IsValid() {
 			t.Errorf("非法 traceparent 不应恢复 span: %q", bad)
 		}
+	}
+}
+
+// TestTraceparentForwardCompatibility 验证非 00 version 与保留 flag 位按 W3C 前向兼容规则处理。
+func TestTraceparentForwardCompatibility(t *testing.T) {
+	prefix := "4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"
+	for _, tc := range []struct {
+		version string
+		flags   string
+		extra   string
+		sampled bool
+	}{
+		{version: "01", flags: "01", sampled: true},
+		{version: "01", flags: "00", sampled: false},
+		{version: "01", flags: "02", sampled: false},
+		{version: "01", flags: "03", sampled: true},
+		{version: "01", flags: "01", extra: "-future", sampled: true},
+	} {
+		tp := tc.version + "-" + prefix + "-" + tc.flags + tc.extra
+		sc := trace.SpanContextFromContext(ContextWithHeaders(context.Background(),
+			[]message.Header{{Key: "traceparent", Value: tp}}))
+		if !sc.IsValid() {
+			t.Fatalf("合法 traceparent 未恢复 span: %q", tp)
+		}
+		if sc.IsSampled() != tc.sampled {
+			t.Fatalf("%q sampled = %v, want %v", tp, sc.IsSampled(), tc.sampled)
+		}
+	}
+}
+
+// TestTraceNilInputs 验证 nil ctx / nil message / nil headers 不会 panic。
+func TestTraceNilInputs(t *testing.T) {
+	m := message.NewMessage([]byte("x"), WithTrace(nil)) //nolint:staticcheck // 明确验证 nil ctx
+	if len(m.Headers) != 0 {
+		t.Fatalf("WithTrace(nil) 不应写头: %+v", m.Headers)
+	}
+
+	if got := Each(nil, nil); got == nil { //nolint:staticcheck // 明确验证 nil ctx 与 nil message
+		t.Fatal("Each(nil, nil) 应返回非 nil context")
+	}
+	if got := Each(context.Background(), nil); got == nil {
+		t.Fatal("Each(ctx, nil) 应返回非 nil context")
+	}
+
+	valid := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	sc := trace.SpanContextFromContext(ContextWithHeaders(nil, //nolint:staticcheck // 明确验证 nil ctx
+		[]message.Header{{Key: "traceparent", Value: valid}}))
+	if !sc.IsValid() {
+		t.Fatal("ContextWithHeaders(nil, headers) 应恢复 span")
 	}
 }

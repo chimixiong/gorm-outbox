@@ -192,15 +192,16 @@ func TestClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []int64
+	// Claim 不保证顺序：只断言集合与各自的 attempts，不绑定索引返回顺序。
+	if len(msgs) != 2 {
+		t.Fatalf("claimed %d 条, want 2", len(msgs))
+	}
+	attemptsByID := make(map[int64]int32, len(msgs))
 	for _, m := range msgs {
-		got = append(got, m.ID)
+		attemptsByID[m.ID] = m.Attempts
 	}
-	if len(got) != 2 || got[0] != ids[0] || got[1] != ids[5] {
-		t.Fatalf("claimed = %v, want [%d %d]", got, ids[0], ids[5])
-	}
-	if msgs[0].Attempts != 1 || msgs[1].Attempts != 5 {
-		t.Fatalf("attempts = %d,%d", msgs[0].Attempts, msgs[1].Attempts)
+	if attemptsByID[ids[0]] != 1 || attemptsByID[ids[5]] != 5 {
+		t.Fatalf("claimed attempts = %v, want id %d:1 id %d:5", attemptsByID, ids[0], ids[5])
 	}
 
 	// 数据库里 attempts / locked_until 已更新。

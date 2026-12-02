@@ -33,14 +33,21 @@ func (f *fakeProducer) got() []*kgo.Record {
 	return append([]*kgo.Record(nil), f.records...)
 }
 
-// TestNew 验证 New 返回带客户端的 Publisher。
+// TestNew 验证 New 返回带客户端的 Publisher，nil 客户端直接报错。
 func TestNew(t *testing.T) {
+	if p, err := New(nil); err == nil || p != nil {
+		t.Fatalf("New(nil) = %v, %v, want nil, error", p, err)
+	}
 	client, err := kgo.NewClient()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if p := New(client); p == nil || p.client != client {
+	p, err := New(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p == nil || p.client != client {
 		t.Fatalf("New 返回 %+v", p)
 	}
 }

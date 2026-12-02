@@ -5,9 +5,6 @@
 # 单条 Payload 的字节上限，默认 65535 字节（MySQL BLOB 上限），不能超过 65535。
 MaxPayload: 65535
 
-# Notify 失败日志的限流窗口；0 表示默认 10s，负数报错。
-NotifyLogInterval: 10s
-
 # Table 由 write.Config 自己声明，构造时调用 internal/store 校验。
 # 表名必须以 _outbox 结尾、小写字母开头，最长 64 字符。
 Table: orders_outbox

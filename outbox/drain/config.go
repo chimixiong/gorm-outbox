@@ -17,7 +17,7 @@ type Config struct {
 	// Route 是本实例负责的 route，必填；一个实例只认一个 route。
 	Route string
 
-	// Workers 是并发轮次数。0 表示默认 2；其他值必须大于等于 1。
+	// Workers 是并发轮次数。0 表示默认 2；其他值必须在 [1, 100]。
 	Workers int
 
 	// BatchSize 是单轮领取上限。0 表示默认 200；其他值必须在 [1, 1000]。
@@ -44,7 +44,9 @@ type Config struct {
 	// 写回使用脱离 Run 取消的 ctx，停机时也会尝试把在途结果落库。
 	WritebackTimeout time.Duration
 
-	// MaxAttempts 是可重试失败的最大次数，达到后进死信。0 表示默认 30；其他值必须在 [1, 1000]。
+	// MaxAttempts 是 Claim 总次数的上限（含首次投递），达到后进死信。
+	// MaxAttempts=30 表示最多 30 次投递、29 次重试，不是 30 次重试。
+	// 0 表示默认 30；其他值必须在 [1, 1000]。
 	MaxAttempts int32
 
 	// BackoffBase 是指数退避的起点。0 表示默认 1s；其他值必须大于 0。
@@ -122,8 +124,8 @@ func (c *Config) Validate() error {
 	if c.PublishLogInterval < 0 {
 		return fmt.Errorf("outbox: Config.PublishLogInterval 不能为负, 实际 %s", c.PublishLogInterval)
 	}
-	if c.Workers < 1 {
-		return fmt.Errorf("outbox: Config.Workers 必须 >= 1, 实际 %d", c.Workers)
+	if c.Workers < 1 || c.Workers > 100 {
+		return fmt.Errorf("outbox: Config.Workers 必须在 [1, %d], 实际 %d", 100, c.Workers)
 	}
 	if c.BatchSize < 1 || c.BatchSize > 1000 {
 		return fmt.Errorf("outbox: Config.BatchSize 必须在 [1, 1000], 实际 %d", c.BatchSize)

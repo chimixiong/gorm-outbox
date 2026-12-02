@@ -80,12 +80,12 @@ func TestMigrate(t *testing.T) {
 		t.Fatalf("重复 Migrate: %v", err)
 	}
 
-	// 旧表演进：补列且保留数据。
+	// 旧表演进：补列、保留数据，并按 Model 校正已有列的类型/长度。
 	old := strings.TrimSuffix(table, "_outbox") + "_old_outbox"
 	_ = db.Migrator().DropTable(old)
 	if err := db.Exec("CREATE TABLE " + old + ` (
 		id bigint NOT NULL AUTO_INCREMENT,
-		route varchar(128) NOT NULL,
+		route varchar(64) NOT NULL,
 		payload blob NOT NULL,
 		scheduled_at datetime(3) NOT NULL,
 		PRIMARY KEY (id)
@@ -101,6 +101,20 @@ func TestMigrate(t *testing.T) {
 	}
 	if n := countRows(t, db, old, "1 = 1"); n != 1 {
 		t.Fatalf("旧表迁移后数据丢失: %d", n)
+	}
+	// AutoMigrate 不只是补缺失列：它会把旧列按 Model 校正为 varchar(128)。
+	oldCols, err := db.Migrator().ColumnTypes(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var routeLen int64
+	for _, c := range oldCols {
+		if c.Name() == ModelColumn.Route {
+			routeLen, _ = c.Length()
+		}
+	}
+	if routeLen != int64(ModelLimit.Route) {
+		t.Fatalf("旧表 route 长度 = %d, want %d（AutoMigrate 会校正已有列）", routeLen, ModelLimit.Route)
 	}
 }
 

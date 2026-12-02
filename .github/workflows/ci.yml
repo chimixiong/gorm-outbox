@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ["1.22", "1.24"]
+        go-version: ["1.26", "1.27"]
     services:
       mysql:
         image: mysql:8.4
@@ -25,15 +25,6 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -41,9 +32,9 @@ jobs:
           go-version: ${{ matrix.go-version }}
       - name: 核心包不引入 contrib 依赖
         run: |
-          core="./outbox/message ./internal/store ./outbox/drain ./outbox/write ./outbox/publish ./outbox/notify ./outbox/log"
+          core="./outbox/message ./internal/store ./outbox/drain ./outbox/write ./outbox/publish ./outbox/log"
           deps=$(go list -deps $core)
-          for bad in go-redis otel; do
+          for bad in go-redis otel prometheus kafka sarama franz-go; do
             if echo "$deps" | grep -q "$bad"; then
               echo "核心子包不应依赖 $bad"; exit 1
             fi
@@ -55,5 +46,4 @@ jobs:
       - name: test (unit + integration + race)
         env:
           OUTBOX_TEST_DSN: outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local
-          OUTBOX_TEST_REDIS_ADDR: 127.0.0.1:6379
         run: go test -race ./...

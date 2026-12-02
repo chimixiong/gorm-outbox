@@ -5,7 +5,7 @@
 
 ## 一、语义与承诺
 
-1. **不得悄悄改变投递语义**：at-least-once、无序、库内不去重、成功即删、唤醒只是加速器、
+1. **不得悄悄改变投递语义**：at-least-once、无序、库内不去重、成功即删、只有轮询、
    `ScheduledAt` 只保证不早于、没有投递历史。这些都是对外承诺，变更必须经过确认并写进 CHANGELOG。
 2. **不得暗示 exactly-once 或顺序保证**。代码、注释、README、示例、skill 里都不能出现
    "只投一次""按顺序投递"之类的表述；需要顺序只能用 `Message.ID` 在消费端重组。
@@ -37,8 +37,8 @@
 
 13. **`Writer.Insert` 必须由调用方传入真实事务句柄**。库不做运行时检查，不得为方便自动 `Begin`。
     业务写入与 outbox 写入必须同事务提交/回滚。
-14. **`Notify` 只在事务提交成功后调用，且保持非阻塞、失败不影响正确性**。不要在事务回调里调用，
-    不要把它改成"通知失败就返回错误"或依赖它保证投递。
+14. **不要重新引入唤醒/推送机制**。当前投递只靠 `IdleInterval` 轮询；如需加回 Notifier/Subscriber，
+    先说明延迟收益与运维成本并征求确认，同时更新语义表、CHANGELOG 与 skill。
 15. **`Config.Validate` 是默认值与校验的唯一入口**。构造函数、SQL 层、示例都不得再补默认值或
     放宽校验；新增约束必须同时加单测。
 16. **Drainer 的防御不能删**：结果切片长度校验、缺失补错、panic 兜底、`PublishTimeout`
@@ -50,18 +50,18 @@
 
 ## 四、包边界与依赖
 
-19. **核心包只依赖 GORM 和标准库**。`outbox/message|write|drain|publish|notify|log` 不得
+19. **核心包只依赖 GORM 和标准库**。`outbox/message|write|drain|publish|log` 不得
     引入 `go-redis`、`otel`、`prometheus`、Kafka 客户端等；这些只能出现在 `contrib` 或 `examples`。
     CI 的依赖检查必须保持通过，新增核心包时同步更新它的包列表。
-20. **依赖方向保持单向**，不得为了复用让 `message`/`log`/`notify` 反向依赖 `write`/`drain`/`store`。
+20. **依赖方向保持单向**，不得为了复用让 `message`/`log` 反向依赖 `write`/`drain`/`store`。
     `internal/store` 不感知退避/死信策略，策略只在 `drain`。
 21. **新增第三方依赖必须先证明标准库/GORM 做不到**，并说明是否只影响 `contrib`；不要为一个
     小工具引入大依赖。
 
 ## 五、测试与验证
 
-22. **单测不得依赖数据库/Redis**；集成测试必须通过 `internal/testdb` 的环境变量门控，未设置时
-    Skip，不能失败。Redis 测试同样按 `OUTBOX_TEST_REDIS_ADDR` 门控。
+22. **单测不得依赖数据库**；集成测试必须通过 `internal/testdb` 的环境变量门控，未设置时
+    Skip，不能失败。
 23. **不得删测试、Skip 测试或放宽断言来让流水线变绿**。行为变了就更新断言并说明新行为；
     修 bug 必须补能复现该 bug 的测试。
 24. **测试要可复现**：退避断言用注入的 jitter/区间断言，不要依赖固定 sleep 和真实时钟抖动；
@@ -82,7 +82,7 @@
 
 ## 七、仓库与操作安全
 
-29. **不得提交真实密钥、密码、Token**。`main.go` 里的 Redis 密码只是本地 compose 测试值，
+29. **不得提交真实密钥、密码、Token**。`deploy/.env` 里的本地 compose 测试值，
     不要扩散到示例/文档；生产配置走环境变量。
 30. **破坏性操作先征求确认**：`git push --force`、`git reset --hard`、删除分支/标签、
     `docker compose down -v`、`DROP TABLE`、批量 UPDATE/DELETE 真实数据。测试库可以按

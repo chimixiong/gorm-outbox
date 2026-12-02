@@ -2,10 +2,11 @@ package drain
 
 import (
 	"fmt"
-	obstore "github.com/chimixiong/gorm-outbox/internal/store"
 	"strings"
 	"testing"
 	"time"
+
+	obstore "github.com/chimixiong/gorm-outbox/internal/store"
 )
 
 // validConfig 返回一份可通过校验的最小配置。
@@ -94,6 +95,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		{"store log interval negative", func(c *Config) { c.StoreLogInterval = -time.Second }},
 		{"publish log interval negative", func(c *Config) { c.PublishLogInterval = -time.Second }},
 		{"workers negative", func(c *Config) { c.Workers = -1 }},
+		{"workers above cap", func(c *Config) { c.Workers = 100 + 1 }},
 		{"batch negative", func(c *Config) { c.BatchSize = -1 }},
 		{"batch too big", func(c *Config) { c.BatchSize = 1001 }},
 		{"idle negative", func(c *Config) { c.IdleInterval = -time.Second }},
@@ -136,6 +138,8 @@ func TestConfigBoundaryValues(t *testing.T) {
 	}{
 		{"table max length", func(c *Config) { c.Table = strings.Repeat("a", 57) + "_outbox" }},
 		{"route max runes", func(c *Config) { c.Route = strings.Repeat("r", obstore.ModelLimit.Route) }},
+		{"workers 1", func(c *Config) { c.Workers = 1 }},
+		{"workers at cap", func(c *Config) { c.Workers = 100 }},
 		{"batch 1", func(c *Config) { c.BatchSize = 1 }},
 		{"batch 1000", func(c *Config) { c.BatchSize = 1000 }},
 		{"max attempts 1", func(c *Config) { c.MaxAttempts = 1 }},

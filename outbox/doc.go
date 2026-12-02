@@ -6,7 +6,7 @@
 //   - at-least-once：消息可能重复投递，消费端幂等是硬前提。
 //   - 不保证任何投递顺序：包括单实例、Workers 为 1。需要顺序时用 Message.ID 做消费端重组。
 //   - 组件不做去重；Message.ID 供消费端去重或重组。
-//   - 唤醒（Notifier/Subscriber）只是加速器：通知丢失、重复、乱序都正常，关掉它系统仍然正确。
+//   - 只靠轮询：Drainer 按 IdleInterval 周期性 Claim，本库不提供唤醒/推送机制。
 //   - 不保证 exactly-once、投递历史、ScheduledAt 的精确性（只保证不早于）。
 //   - 成功即删；死信通过 dead_at 保留，需人工 Writer.Requeue 重放。
 //
@@ -16,7 +16,6 @@
 //	outbox/write    Config、Writer（建表、事务内写入、死信重放）
 //	outbox/drain    Config、Drainer（领取、投递、写回）
 //	outbox/publish  Publisher、Permanent
-//	outbox/notify   Notifier、Subscriber
 //	outbox/log      Logger、SetLogger
 //
 // SQL 层是 internal/store，不对外：Writer 与 Drainer 各自按 Config.Table 建一个
@@ -28,7 +27,7 @@
 //	if err != nil {
 //		return err
 //	}
-//	if err := w.Migrate(ctx, db); err != nil { // 建表；生产环境由发布任务单点执行
+//	if err := w.Migrate(ctx, db); err != nil { // 建表或升级；生产环境由发布任务单点执行
 //		return err
 //	}
 //	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -37,7 +36,6 @@
 //	if err != nil {
 //		return err
 //	}
-//	w.Notify(ctx) // 事务提交成功后再通知
 //
 //	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 //		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {

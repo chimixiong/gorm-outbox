@@ -1,6 +1,6 @@
 ---
 name: gorm-outbox
-description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixiong/gorm-outbox）：事务性 Outbox、业务事务内入队、后台 Drainer 投递、Publisher 适配器、唤醒与观测。任务涉及 outbox、事务消息、双写、可靠事件发布、at-least-once、死信，或要读写出 <name>_outbox 表时，先读本 skill，即使没有点名 gorm-outbox。
+description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixiong/gorm-outbox）：事务性 Outbox、业务事务内入队、后台 Drainer 轮询投递、Publisher 适配器与观测。任务涉及 outbox、事务消息、双写、可靠事件发布、at-least-once、死信，或要读写出 <name>_outbox 表时，先读本 skill，即使没有点名 gorm-outbox。
 ---
 
 # gorm-outbox 集成
@@ -8,8 +8,9 @@ description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixio
 单表即队列：写侧在业务事务里插一行，后台 `Drainer` 用 `FOR UPDATE SKIP LOCKED` + 租约领取，交给
 `Publisher`，成功删行、失败退避、永久失败进死信。写侧只依赖数据库，投递失败只影响延迟，不会静默丢消息。
 
-- 模块：`github.com/chimixiong/gorm-outbox`，Go 1.22+，GORM 1.31.2+，MySQL 8.0+（只支持 MySQL）
-- 核心包只用 GORM 和标准库；Kafka / Redis / HTTP 都是可选适配器或示例
+- 模块：`github.com/chimixiong/gorm-outbox`，Go 1.26+，GORM 1.31.2+，MySQL 8.0+（只支持 MySQL）
+- 核心包只用 GORM 和标准库；Kafka / HTTP 由 `examples/` 里的适配器展示
+- 只有轮询：没有推送、webhook 或 broker 唤醒
 
 ## 何时用
 
@@ -34,7 +35,7 @@ description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixio
 | 投递 | at-least-once。重复是正常输入，消费端必须按 `Message.ID` 幂等 |
 | 顺序 | 完全无序，单实例、`Workers=1` 也一样 |
 | 去重 | 库不做；`Message.ID` 在单表内递增，可用于去重/重组 |
-| 唤醒 | 只是加速器，丢失/重复/乱序都不影响正确性；不接也能靠轮询工作 |
+| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
 | 成功 | 立即删行，表大小只反映当前积压 |
 | 失败 | 指数退避 + equal jitter；`publish.Permanent(err)` 或达到 `MaxAttempts` 进死信 |
 | 死信 | 保留 `dead_at` 行，人工用 `Writer.Requeue` 重放 |
@@ -59,7 +60,6 @@ import (
 
 	"github.com/chimixiong/gorm-outbox/outbox/drain"
 	"github.com/chimixiong/gorm-outbox/outbox/message"
-	"github.com/chimixiong/gorm-outbox/outbox/notify"
 	"github.com/chimixiong/gorm-outbox/outbox/publish"
 	"github.com/chimixiong/gorm-outbox/outbox/write"
 	"gorm.io/driver/mysql"
@@ -76,16 +76,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 同进程用 MemoryNotifySubscriber；跨进程换 contrib/redisnotify。
-	// 必须用同一个实例同时接 Writer 和 Drainer，否则写侧的通知没人订阅。
-	mem := notify.NewMemoryNotifySubscriber()
-
-	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"}, write.WithNotifier(mem))
+	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// 只能在发布任务、迁移 job 或单实例启动路径执行；AutoMigrate 没有迁移锁。
+	// 只能在发布任务、迁移 job 或单实例启动路径执行；AutoMigrate 没有迁移锁，
+	// 且会按 Model 校正已有列的类型与长度，大表上可能触发 ALTER TABLE。
 	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
@@ -101,9 +98,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// 只在事务提交成功后通知。丢了也没关系，轮询是兜底。
-	w.Notify(ctx)
-
 	// 最小 Publisher：逐条投递并收集结果。真实下游见 references/publishers.md。
 	pub := publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 		return publish.PublishEach(ctx, msgs, func(ctx context.Context, m *message.Message) error {
@@ -115,7 +109,7 @@ func main() {
 	d, err := drain.NewDrainer(&drain.Config{
 		Table: "orders_outbox",
 		Route: "order.created", // 必须与 Message.Route 完全一致
-	}, db, pub, drain.WithSubscriber(mem))
+	}, db, pub)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -147,14 +141,14 @@ func main() {
 | 规则 | 违反的后果 |
 | --- | --- |
 | `Insert(ctx, tx, ...)` 必须在业务事务内，传 `db.Transaction` 回调里的 `tx` | 库不检查句柄是否为事务；绕过事务则回滚后留下幽灵消息 |
-| 事务提交成功后才调 `w.Notify(ctx)`，不要在事务回调里调 | 消费者被叫醒却找不到行；回滚后信号已发出 |
 | Writer 与 Drainer 的 `Table` 必须相同 | 写 A 表、投 B 表，消息永远不投递，且没有报错 |
 | `Message.Route` 必须等于 Drainer 的 `Config.Route` | 该 route 永远不被领取；一个 Drainer 只认一个 route |
 | `Publisher.Publish` 返回与 `msgs` 等长、下标一一对应的错误切片 | 归因错位：成功的消息被重试，失败的消息被删除 |
 | 不可重试的错误用 `publish.Permanent(err)` 包装 | 无意义重试到 `MaxAttempts`，延迟死信告警 |
 | 消费端按 `Message.ID` 幂等 | 重复消费造成业务副作用 |
-| `Migrate` 只由单点执行 | 并发 `AutoMigrate` 可能撞重复索引等 DDL 错误 |
+| `Migrate` 只由单点执行 | 并发 `AutoMigrate` 可能撞重复索引等 DDL 错误；它还会校正已有列，需评估大表 `ALTER TABLE` |
 | `Lease > PublishTimeout + WritebackTimeout` | 配置校验强制；写回余量不足会放大重复投递 |
+| 延迟要求高于 `IdleInterval` | 只有轮询，没有推送；调小 `IdleInterval` 换更频繁的空 Claim |
 | 不要直接读写 outbox 表来"修状态" | 绕过栅栏和租约；运维操作见 `gorm-outbox-ops` skill |
 
 字段上限：`Route` 不超过 128 字符；`Payload` 非空且不超过 `MaxPayload`（默认 65535 字节）；`Headers` 序列化后不超过 8 KiB；
@@ -166,17 +160,17 @@ func main() {
 
 | 任务 | 文件 |
 | --- | --- |
-| Writer、表结构、事务内写入、Notify、Requeue、消息字段 | [references/write-side.md](references/write-side.md) |
-| Drainer 配置、Run/Close/RunOnce/RunOnceRoute、路由部署、租约与退避、唤醒、日志 | [references/delivery-side.md](references/delivery-side.md) |
+| Writer、表结构、事务内写入、Requeue、消息字段 | [references/write-side.md](references/write-side.md) |
+| Drainer 配置、Run/Close/RunOnce/RunOnceRoute、路由部署、租约与退避、日志 | [references/delivery-side.md](references/delivery-side.md) |
 | 实现 HTTP / Kafka / handler / 任意下游的 Publisher，错误分类与批量归因 | [references/publishers.md](references/publishers.md) |
 | 建表迁移、积压告警、死信重放、事故排查、DSN 时区、容量与调优 | 同级 skill `../gorm-outbox-ops/SKILL.md` |
 
 ## 交付前自检
 
 1. 业务写入和 `Insert` 是否在同一个 `db.Transaction` 回调里，且用的是回调的 `tx`。
-2. `Notify` 是否在事务返回且 `err == nil` 之后。
-3. Writer 与 Drainer 的 `Table`、消息与 Drainer 的 `Route` 是否逐字一致。
-4. Publisher 是否返回等长切片、逐条归因、`Permanent` 分类正确、透传 `Message.ID`。
-5. 消费端是否对 `Message.ID` 幂等，代码/文档是否明确无序与可能重复。
-6. `Migrate` 是否只放在迁移 job/单实例路径。
-7. 停机是否用独立 ctx 调 `Close`，而不是仅取消 `Run` 的 ctx。
+2. Writer 与 Drainer 的 `Table`、消息与 Drainer 的 `Route` 是否逐字一致。
+3. Publisher 是否返回等长切片、逐条归因、`Permanent` 分类正确、透传 `Message.ID`。
+4. 消费端是否对 `Message.ID` 幂等，代码/文档是否明确无序与可能重复。
+5. `Migrate` 是否只放在迁移 job/单实例路径。
+6. 停机是否用独立 ctx 调 `Close`，而不是仅取消 `Run` 的 ctx。
+7. 延迟目标与 `IdleInterval` 是否匹配（纯轮询，没有唤醒兜底）。

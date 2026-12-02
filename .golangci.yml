@@ -1,0 +1,28 @@
+# golangci-lint v2 配置。完整检查由 Makefile 的 lint 目标执行。
+version: "2"
+
+run:
+  # 单次 lint 的总超时。
+  timeout: 5m
+  # 同时分析测试文件，测试代码也要保持可维护。
+  tests: true
+
+linters:
+  # 显式列出标准检查集，避免上游修改默认集时行为悄悄变化。
+  default: none
+  enable:
+    # 检查未处理的 error 返回值。
+    - errcheck
+    # Go 官方静态检查。
+    - govet
+    # 检查无效赋值。
+    - ineffassign
+    # 检查可疑代码和常见错误。
+    - staticcheck
+    # 检查未使用的标识符。
+    - unused
+
+issues:
+  # 不在达到固定条数后截断输出，完整暴露问题。
+  max-issues-per-linter: 0
+  max-same-issues: 0

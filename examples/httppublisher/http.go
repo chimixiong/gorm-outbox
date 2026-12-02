@@ -36,12 +36,10 @@ func (p *Publisher) Publish(ctx context.Context, msgs []*message.Message) []erro
 
 // publishOne 发一次 POST：2xx 成功，408/425/429 与网络错误可重试，其余 4xx 永久失败，5xx 可重试。
 func (p *Publisher) publishOne(ctx context.Context, msg *message.Message) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, msg.Route, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, msg.Route, bytes.NewReader(msg.Payload))
 	if err != nil {
 		return publish.Permanent(err)
 	}
-	req.Body = io.NopCloser(bytes.NewReader(msg.Payload))
-	req.ContentLength = int64(len(msg.Payload))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("outbox-id", strconv.FormatInt(msg.ID, 10))
 	for _, h := range msg.Headers {
@@ -52,8 +50,9 @@ func (p *Publisher) publishOne(ctx context.Context, msg *message.Message) error 
 	if err != nil {
 		return fmt.Errorf("http 投递失败: %w", err)
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	defer func() { _ = resp.Body.Close() }()
+	// 读完响应体，避免大于缓冲区时连接无法复用；读取受 ctx 截止约束。
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:

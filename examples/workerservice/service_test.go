@@ -80,8 +80,11 @@ func TestRunShutsDownOnContextCancel(t *testing.T) {
 func TestRunReturnsDrainerError(t *testing.T) {
 	d, published := newTestDrainer(t, "t_workerservice_error_outbox")
 	runCtx, stop := context.WithCancel(context.Background())
-	first := make(chan error, 1)
-	go func() { first <- d.Run(runCtx) }()
+	first := make(chan struct{}, 1)
+	go func() {
+		_ = d.Run(runCtx)
+		first <- struct{}{}
+	}()
 
 	select {
 	case <-published:

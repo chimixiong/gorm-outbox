@@ -7,40 +7,37 @@
 `github.com/chimixiong/gorm-outbox` 是一个 Go 的事务性 Outbox 库：业务写入与消息入队放在同一个
 MySQL 事务里，后台 `Drainer` 异步投递，解决双写问题。
 
-- Go 1.22；GORM 1.31.2+；MySQL 8.0+，**只支持 MySQL**
-- 核心包只依赖 GORM 与标准库；Kafka / Redis / OpenTelemetry 都是可选 `contrib` 或示例
-- 语义：at-least-once、无序、库内不去重、成功即删、唤醒只是加速器、死信人工 `Requeue`
+- Go 1.26；GORM 1.31.2+；MySQL 8.0+，**只支持 MySQL**
+- 核心包只依赖 GORM 与标准库；Kafka / HTTP 是示例，OpenTelemetry 是可选 `contrib`
+- 语义：at-least-once、无序、库内不去重、成功即删、只有轮询（无唤醒/推送）、死信人工 `Requeue`
 
 ## 目录与职责
 
 ```
 outbox/                  对外库
   message/               Message / Header / 函数选项（纯数据）
-  write/                 Writer：事务内 Insert、Migrate、Notify、Requeue
+  write/                 Writer：事务内 Insert、Migrate、Requeue
   drain/                 Drainer：Claim、Publisher 调用、写回、退避/死信
   publish/               Publisher 契约、Permanent/IsPermanent、PublishEach
-  notify/                Notifier / Subscriber / 进程内实现
   log/                   Logger 抽象、SetLogger、限流器
-  contrib/redisnotify/   Redis pub/sub 唤醒
   contrib/otelprop/      traceparent 传播
   skills/                给 AI 编程用的 skill（公开 API 变更时同步）
 internal/store/          唯一 SQL 层：Model、Migrate、Insert/Claim/Delete/RetryLater/DeadLetter/Requeue
 internal/testdb/         集成测试 DSN 与连接复用
 examples/                Kafka / HTTP / handler Publisher、进程生命周期
-deploy/                  本地 MySQL + Redis Cluster compose（不参与库构建）
+deploy/                  本地 MySQL compose（不参与库构建）
 config/                  Writer / Drainer 默认值参考 YAML（库不读取）
 main.go                  可选的本地可运行 demo（.gitignore 忽略，仓库中不含）
 ```
 
-依赖方向是单向的：`write`/`drain` 依赖 `internal/store`、`message`、`publish`、`notify`、`log`；
-`publish`/`store` 依赖 `message`；`message`、`log`、`notify` 是叶子。不要制造反向依赖。
+依赖方向是单向的：`write`/`drain` 依赖 `internal/store`、`message`、`publish`、`log`；
+`publish`/`store` 依赖 `message`；`message`、`log` 是叶子。不要制造反向依赖。
 
 ## 构建与测试
 
 ```bash
-gofmt -l .                 # 应为空
-go vet ./...
-go test ./...              # 单测；不设置 DSN 时集成测试自动 Skip
+make check                 # build + gofmt + golangci-lint（含 govet）+ govulncheck + 单测
+make test                  # 单测；不设置 DSN 时集成测试自动 Skip
 ```
 
 集成测试（MySQL 必须带 `parseTime=True`，`loc` 与会话时区一致）：
@@ -50,15 +47,14 @@ cp deploy/.env.example deploy/.env
 docker compose -f deploy/docker-compose.yml up -d
 
 export OUTBOX_TEST_DSN='outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local'
-export OUTBOX_TEST_REDIS_ADDR=127.0.0.1:7001
-export OUTBOX_TEST_REDIS_PASSWORD=outbox_redis
-go test -race ./...
+make test-integration
 ```
 
-- `internal/testdb.Open` 负责按环境变量跳过；Redis 测试同样按 `OUTBOX_TEST_REDIS_ADDR` 跳过。
-- CI 跑 `go vet ./...` 和 `go test -race ./...`，并检查核心包依赖图里不含 `go-redis`、`otel`。
+- `internal/testdb.Open` 负责按环境变量跳过。
+- `make lint` 跑 `golangci-lint`，`make vuln` 跑 `govulncheck`；CI 跑 `go vet ./...` 和
+  `go test -race ./...`，并检查核心包依赖图里不含 `go-redis`、`otel`、`prometheus`、Kafka 客户端。
   改动包布局时同步更新 `.github/workflows/ci.yml` 里的核心包列表。
-- 基准（需要 `OUTBOX_TEST_DSN`）：`go test ./outbox/... ./internal/store/... -run '^$' -bench . -benchmem`。
+- 基准（需要 `OUTBOX_TEST_DSN`）：`make bench`。
 
 ## 架构不变量
 
@@ -75,10 +71,10 @@ go test -race ./...
    `DATE_ADD`。不要用应用时钟写首投时间。
 7. **attempts 栅栏**：Claim 时自增，`RetryLater` / `DeadLetter` 的 UPDATE 必须带 `attempts` 相等条件；
    成功删除不加栅栏（幂等）。
-8. **写侧要求调用方传真实事务句柄**（库不做运行时检查）；`Notify` 只在提交后、非阻塞、失败不影响正确性。
+8. **写侧要求调用方传真实事务句柄**（库不做运行时检查）；Writer 只写表，不负责唤醒，投递靠轮询。
 9. **投递侧不信任 Publisher**：结果切片短了按失败补齐、超长忽略、panic 转成该批错误；下游故障
    永远不让 `Run` 返回。写回失败不回滚投递，靠租约过期恢复。
-10. **语义承诺不可悄悄扩大**：at-least-once、无序、不去重、成功即删、唤醒可丢、`ScheduledAt`
+10. **语义承诺不可悄悄扩大**：at-least-once、无序、不去重、成功即删、只有轮询、`ScheduledAt`
     只保证不早于、没有投递历史。
 
 ## 修改约定
@@ -94,7 +90,7 @@ go test -race ./...
 - **文档简洁、准确，与实现一致**：除代码、SQL 与命令行片段外，不使用箭头、长破折号、乘号、约等号等特殊符号或 emoji；中英两版内容逐条对应。
 - **测试**：单测不连数据库；集成测试用 `testdb` 环境变量门控；表驱动、断言可复现行为。
   不要为了通过而删测试或放宽断言。
-- 新增 Publisher 适配器优先放 `examples/`；可复用、与核心语义相关的观测/唤醒实现放 `contrib/`。
+- 新增 Publisher 适配器优先放 `examples/`；可复用、与核心语义相关的观测实现放 `contrib/`。
 
 ## 代码风格
 
@@ -112,5 +108,5 @@ go test -race ./...
 | 写侧行为 | `outbox/write/write.go`、`outbox/write/config.go`、`internal/store/store.go` |
 | 投递/退避/死信 | `outbox/drain/dispatch.go`、`outbox/drain/config.go` |
 | 表结构与 SQL | `internal/store/model.go`、`internal/store/migrate.go` |
-| 行为契约与测试方式 | `CONTRIBUTING.md`、对应包的 `_test.go` |
+| 行为契约与测试方式 | `CONTRIBUTING.md` / `CONTRIBUTING.zh-CN.md`、对应包的 `_test.go` |
 | 给用户 AI 的使用说明 | `outbox/skills/gorm-outbox/SKILL.md`、`outbox/skills/gorm-outbox-ops/SKILL.md` |

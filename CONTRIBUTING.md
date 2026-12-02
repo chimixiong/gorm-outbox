@@ -1,31 +1,34 @@
 # Contributing
 
+English | [简体中文](CONTRIBUTING.zh-CN.md)
+
 Thanks for taking a look. This file covers the parts that would only add noise to the README: local
 setup, benchmarks, repository layout, package graph and conventions.
 
 ## Local setup
 
 ```bash
-# 1. Start MySQL and a Redis Cluster
+# 1. Start MySQL
 cp deploy/.env.example deploy/.env
 docker compose -f deploy/docker-compose.yml up -d
 
-# 2. Unit tests (no database needed)
-go test ./...
+# 2. Build, gofmt, golangci-lint (includes govet), govulncheck and unit tests
+make check
 
 # 3. Integration tests with the race detector
 export OUTBOX_TEST_DSN='outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local'
-export OUTBOX_TEST_REDIS_ADDR=127.0.0.1:7001
-export OUTBOX_TEST_REDIS_PASSWORD=outbox_redis
-go test -race ./...
+make test-integration
 
 # 4. Benchmarks (needs OUTBOX_TEST_DSN; both benchmarks live in different packages)
-go test ./outbox/... ./internal/store/... -run '^$' -bench . -benchmem
+make bench
 ```
 
-Integration tests skip themselves when `OUTBOX_TEST_DSN` is unset; the Redis tests do the same with
-`OUTBOX_TEST_REDIS_ADDR`. See [`deploy/README.md`](deploy/README.md) for the compose stack, ports and
-the time zone requirements of the DSN.
+The `Makefile` uses `golangci-lint` and `govulncheck` from `PATH`; override them with
+`GOLANGCI_LINT=/path/to/golangci-lint` or `GOVULNCHECK=/path/to/govulncheck`. `make test` runs the unit
+tests only, and `make lint` / `make vuln` run the two static checks independently. `govulncheck` also
+scans the active Go toolchain, so use the latest patch release of Go. Integration tests skip
+themselves when `OUTBOX_TEST_DSN` is unset. See [`deploy/README.md`](deploy/README.md) for the compose
+stack, ports and the time zone requirements of the DSN.
 
 Reference numbers, for a sense of magnitude only (not an SLA, measured on a local machine against
 MySQL 8.4 with 200 iterations):
@@ -43,17 +46,17 @@ outbox/                 core packages (GORM plus the standard library only)
   drain/                Config / Drainer / dispatch
   write/                Config / Writer (in-transaction writes)
   publish/              Publisher / Permanent
-  notify/               Notifier / Subscriber
   log/                  Logger / SetLogger
-  contrib/redisnotify/  Redis pub/sub wakeups (go-redis)
   contrib/otelprop/     traceparent propagation (otel)
   skills/               skills for AI coding assistants (kept in sync with public API changes)
 config/                 reference YAML for the writer and drainer defaults (not loaded by the library)
 examples/               kafka / http / handler / lifecycle
 internal/store/         Model / Migrate / Store (the only SQL layer, not exported)
 internal/testdb/        integration test DSN
-deploy/                 docker-compose and configs for MySQL and a Redis Cluster
+deploy/                 docker-compose and config for MySQL
 .github/workflows/      CI
+.golangci.yml           golangci-lint configuration (used by make lint)
+Makefile                local build / fmt / vet / lint / vuln / test targets
 ```
 
 ## Package graph
@@ -66,7 +69,6 @@ flowchart TD
   subgraph LEAF["Leaf packages (no internal dependencies)"]
     message["outbox/message<br/>Message / Header"]
     log["outbox/log<br/>Logger / Limiter"]
-    notify["outbox/notify<br/>Notifier / Subscriber"]
   end
 
   publish["outbox/publish<br/>Publisher / Permanent"]
@@ -80,13 +82,11 @@ flowchart TD
 
   write --> message
   write --> store
-  write --> notify
   write --> log
 
   drain --> message
   drain --> store
   drain --> publish
-  drain --> notify
   drain --> log
 ```
 
@@ -97,13 +97,8 @@ depends on them:
 flowchart LR
   message["outbox/message"]
   log["outbox/log"]
-  notify["outbox/notify"]
   publish["outbox/publish"]
   drain["outbox/drain"]
-
-  redisnotify["contrib/redisnotify"] --> notify
-  redisnotify --> log
-  redisnotify --> redis["go-redis"]
 
   otelprop["contrib/otelprop"] --> message
   otelprop --> otel["otel/trace"]
@@ -117,12 +112,10 @@ flowchart LR
 | --- | --- | --- | --- |
 | `outbox/message` | Message / Header / options (pure data) | none | none |
 | `outbox/log` | `Logger` interface plus rate-limited logging | none | none |
-| `outbox/notify` | `Notifier` / `Subscriber` contracts | none | none |
 | `internal/store` | The only SQL layer: `Insert` / `Claim` / writeback; not exported | message | gorm |
 | `outbox/publish` | `Publisher` contract plus `Permanent` | message | none |
-| `outbox/write` | Write side: `Migrate` / `Insert` / `Notify` / `Requeue` | store, message, notify, log | gorm |
-| `outbox/drain` | Delivery side: claim, publish, write back | store, publish, message, notify, log | gorm |
-| `outbox/contrib/redisnotify` | Redis pub/sub wakeup source | notify, log | go-redis |
+| `outbox/write` | Write side: `Migrate` / `Insert` / `Requeue` | store, message, log | gorm |
+| `outbox/drain` | Delivery side: claim, publish, write back | store, publish, message, log | gorm |
 | `outbox/contrib/otelprop` | Injects traceparent into headers | message | otel/trace |
 | `examples/*publisher` | Downstream adapter examples | message, publish | franz-go, net/http and friends |
 | `examples/workerservice` | Attaches a `Drainer` to a process lifecycle | drain | none |
@@ -156,9 +149,10 @@ not scan the whole table.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on Go 1.22 and 1.24. Each job runs, in order: a dependency check that
-keeps `go-redis` and `otel` out of the core packages, a `gofmt -l .` check, `go vet ./...`, and
-`go test -race ./...` against MySQL 8.4 and Redis 7 service containers (Redis enables the
-`redisnotify` integration test).
+`.github/workflows/ci.yml` runs on Go 1.26 and 1.27. Each job runs, in order: a dependency check that
+keeps `go-redis`, `otel`, `prometheus` and Kafka clients out of the core packages, a `gofmt -l .`
+check, `go vet ./...`, and `go test -race ./...` against a MySQL 8.4 service container. Locally,
+`make check` runs the same build/format/test checks plus `golangci-lint` (which includes `govet`)
+and `govulncheck`.
 
 Versioning follows SemVer, and `CHANGELOG.md` is updated by hand for every release.

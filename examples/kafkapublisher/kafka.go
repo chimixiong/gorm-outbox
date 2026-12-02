@@ -25,9 +25,12 @@ type Publisher struct {
 	client producer
 }
 
-// New 用已有的 kgo.Client 构造 Publisher。
-func New(client *kgo.Client) *Publisher {
-	return &Publisher{client: client}
+// New 用已有的 kgo.Client 构造 Publisher；client 为 nil 时返回 error。
+func New(client *kgo.Client) (*Publisher, error) {
+	if client == nil {
+		return nil, errors.New("outbox: kafkapublisher.New 的 client 不能为 nil")
+	}
+	return &Publisher{client: client}, nil
 }
 
 // Publish 逐条 Produce，等待全部回执后按原下标返回错误。

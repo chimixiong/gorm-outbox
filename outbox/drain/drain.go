@@ -12,7 +12,6 @@ import (
 	"github.com/chimixiong/gorm-outbox/internal/store"
 	outboxlog "github.com/chimixiong/gorm-outbox/outbox/log"
 	"github.com/chimixiong/gorm-outbox/outbox/message"
-	"github.com/chimixiong/gorm-outbox/outbox/notify"
 	"github.com/chimixiong/gorm-outbox/outbox/publish"
 	"gorm.io/gorm"
 )
@@ -29,7 +28,7 @@ type storeAPI interface {
 var _ storeAPI = (*store.Store)(nil)
 
 // Drainer 领取本表的消息、交给 Publisher、按结果写回。
-// Run 阻塞，Close 幂等并停止 Run；Close 应在 Run 启动后调用。
+// Run 阻塞；Close 幂等并停止 Run。Close 先于 Run 调用时，Run 直接返回 context.Canceled。
 type Drainer struct {
 	// cfg 是 Validate 后的投递配置指针；构造后调用方不应再修改。
 	cfg *Config
@@ -41,21 +40,19 @@ type Drainer struct {
 	publisher publish.Publisher
 	// logger 是库内部日志实现，构造时取全局默认（默认 slog）。
 	logger outboxlog.Logger
-	// subscriber 是可选唤醒订阅；nil 表示纯轮询。
-	subscriber notify.Subscriber
 
 	// mu 保护 Run/Close 的启动与取消状态。
 	mu sync.Mutex
 	// started 标记 Run 是否已调用（只允许一次）。
 	started bool
+	// closed 标记 Close 是否已调用；Close 先于 Run 时，Run 不再启动。
+	closed bool
 	// cancel 用于停止 Run。
 	cancel context.CancelFunc
-	// wg 等待所有后台 goroutine 退出（workers/fanout）。
+	// wg 等待所有后台 worker 退出。
 	wg sync.WaitGroup
-	// ready 在 Run 注册完所有 goroutine 后关闭，避免 Close 的 Wait 与 Add 并发。
+	// ready 在 Run 启动完所有 worker 后关闭，避免 Close 的 Wait 与 Add 并发。
 	ready chan struct{}
-	// wakeChs 是每个 worker 的唤醒通道，容量为 1，突发自然合并。
-	wakeChs []chan struct{}
 
 	// storeLog 是数据库错误日志的限流器，窗口由 Config.StoreLogInterval 决定。
 	storeLog *outboxlog.Limiter
@@ -63,17 +60,9 @@ type Drainer struct {
 	publishLog *outboxlog.Limiter
 }
 
-// DrainerOption 配置 Drainer。
-type DrainerOption func(*Drainer)
-
-// WithSubscriber 注入唤醒订阅；不注入时只轮询。
-func WithSubscriber(s notify.Subscriber) DrainerOption {
-	return func(d *Drainer) { d.subscriber = s }
-}
-
 // NewDrainer 创建投递器。cfg、db、publisher 必须非 nil；cfg 会被补齐默认值并校验。
 // 投递器按 Config.Table 自行绑定 SQL 层。
-func NewDrainer(cfg *Config, db *gorm.DB, publisher publish.Publisher, opts ...DrainerOption) (*Drainer, error) {
+func NewDrainer(cfg *Config, db *gorm.DB, publisher publish.Publisher) (*Drainer, error) {
 	if cfg == nil {
 		return nil, errors.New("outbox: NewDrainer 的 cfg 不能为 nil")
 	}
@@ -88,11 +77,11 @@ func NewDrainer(cfg *Config, db *gorm.DB, publisher publish.Publisher, opts ...D
 	if err != nil {
 		return nil, err
 	}
-	return newDrainer(cfg, db, st, publisher, opts...)
+	return newDrainer(cfg, db, st, publisher)
 }
 
 // newDrainer 是测试缝：允许注入 fake 的 storeAPI，NewDrainer 建好 Store 后转调它。
-func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publisher, opts ...DrainerOption) (*Drainer, error) {
+func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publisher) (*Drainer, error) {
 	if cfg == nil {
 		return nil, errors.New("outbox: Drainer 的 cfg 不能为 nil")
 	}
@@ -117,9 +106,6 @@ func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publish
 		publishLog: outboxlog.NewLimiter(cfg.PublishLogInterval),
 		ready:      make(chan struct{}),
 	}
-	for _, opt := range opts {
-		opt(d)
-	}
 	return d, nil
 }
 
@@ -137,31 +123,19 @@ func (d *Drainer) Run(ctx context.Context) error {
 		d.mu.Unlock()
 		return errors.New("outbox: Drainer.Run 只能调用一次")
 	}
+	if d.closed {
+		d.mu.Unlock()
+		return context.Canceled
+	}
 	d.started = true
 	runCtx, cancel := context.WithCancel(ctx)
 	d.cancel = cancel
 	d.mu.Unlock()
 	defer cancel()
 
-	notify := "off"
-	if d.subscriber != nil {
-		notify = "on"
-	}
 	d.logger.Info("outbox: 投递器启动",
 		"table", d.cfg.Table, "route", d.cfg.Route, "workers", d.cfg.Workers,
-		"batch", d.cfg.BatchSize, "idle_interval", d.cfg.IdleInterval, "notify", notify)
-
-	// 通知订阅
-	if d.subscriber != nil {
-		if src := d.subscriber.Subscribe(d.cfg.Table); src != nil {
-			d.wakeChs = make([]chan struct{}, d.cfg.Workers)
-			for i := range d.wakeChs {
-				d.wakeChs[i] = make(chan struct{}, 1)
-			}
-			d.wg.Add(1)
-			go d.fanout(runCtx, src)
-		}
-	}
+		"batch", d.cfg.BatchSize, "idle_interval", d.cfg.IdleInterval)
 
 	for id := range d.cfg.Workers {
 		d.wg.Add(1)
@@ -176,11 +150,18 @@ func (d *Drainer) Run(ctx context.Context) error {
 	return runCtx.Err()
 }
 
-// Close 停止投递并等待在途轮次结束。幂等；Run 未启动时是空操作，建议在 Run 启动后调用。
+// Close 停止投递并等待在途轮次结束。幂等。
+//
+// Close 可以先于 Run 调用：此后 Run 会直接返回 context.Canceled，不再启动任何 goroutine。
+// 这消除了“go Run 后立刻 Close，Close 返回 nil 但 Run 仍在跑”的时序竞态。
+//
+// 返回时如果 ctx 已经结束，返回 ctx.Err()，即使 worker 恰好同时完成；
+// 否则返回 nil。这样调用方的停机超时总能被观察，不受 select 随机选择影响。
 //
 // 不做停机前强制排空：未写回结果的行仍持有租约，过期后会被下一个进程领走。
 func (d *Drainer) Close(ctx context.Context) error {
 	d.mu.Lock()
+	d.closed = true
 	started, cancel, ready := d.started, d.cancel, d.ready
 	d.mu.Unlock()
 
@@ -207,6 +188,9 @@ func (d *Drainer) Close(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -239,7 +223,7 @@ func (d *Drainer) loop(ctx context.Context, id int) {
 		switch {
 		case err != nil && ctx.Err() == nil:
 			d.logStoreError(id, err)
-			if !d.sleepOrWake(ctx, d.cfg.ErrorInterval, id) {
+			if !d.sleep(ctx, d.cfg.ErrorInterval) {
 				return
 			}
 			continue
@@ -250,59 +234,29 @@ func (d *Drainer) loop(ctx context.Context, id int) {
 
 		case n >= d.cfg.BatchSize:
 			// 满批但至少有失败：失败行已退避，睡一小会儿，避免毫秒级连打。
-			if !d.sleepOrWake(ctx, d.cfg.MinRetryInterval, id) {
+			if !d.sleep(ctx, d.cfg.MinRetryInterval) {
 				return
 			}
 			continue
 		}
 
-		if !d.sleepOrWake(ctx, d.cfg.IdleInterval, id) {
+		if !d.sleep(ctx, d.cfg.IdleInterval) {
 			return
 		}
 	}
 }
 
-// sleepOrWake 睡 dur，或被唤醒立即返回。返回 false 表示 ctx 已取消。
-func (d *Drainer) sleepOrWake(ctx context.Context, dur time.Duration, id int) bool {
+// sleep 睡 dur，ctx 取消时立即返回 false。
+// 纯轮询模式下间隔由 IdleInterval / ErrorInterval 控制。
+func (d *Drainer) sleep(ctx context.Context, dur time.Duration) bool {
 	timer := time.NewTimer(dur)
 	defer timer.Stop()
 
-	if id >= 0 && id < len(d.wakeChs) {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-timer.C:
-			return true
-		case <-d.wakeChs[id]:
-			return true
-		}
-	}
 	select {
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
 		return true
-	}
-}
-
-// fanout 把唤醒源扇出到每个 worker 的独立通道（容量为 1，突发自然合并）。
-func (d *Drainer) fanout(ctx context.Context, src <-chan struct{}) {
-	defer d.wg.Done()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case _, ok := <-src:
-			if !ok {
-				return
-			}
-			for _, ch := range d.wakeChs {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
-		}
 	}
 }
 

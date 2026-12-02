@@ -105,7 +105,7 @@ func (p *Publisher) publishOne(ctx context.Context, m *message.Message) error {
 	req.Header.Set("outbox-id", strconv.FormatInt(m.ID, 10))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	for _, h := range m.Headers {
-		req.Header.Set(h.Key, h.Value)
+		req.Header.Add(h.Key, h.Value)
 	}
 
 	resp, err := p.client.Do(req)

@@ -14,10 +14,10 @@ without a message" nor "message without a business row" can happen.
 
 - A table is a queue: one `<name>_outbox` per business flow, claimed with `FOR UPDATE SKIP LOCKED` and
   a lease, so instances collaborate with no coordination
-- No middleware dependency: the core packages need only GORM and the standard library; Kafka, Redis
-  and HTTP are optional adapters
-- Wakeups only accelerate: it works without Redis, and wiring it in drops the floor from one polling
-  interval to milliseconds
+- No middleware dependency: the core packages need only GORM and the standard library; Kafka and HTTP
+  are optional adapter examples
+- Pure polling: a Drainer polls every `IdleInterval` and claims what is due; there is no push,
+  webhook or broker wakeup to run or to lose
 
 ## Installation
 
@@ -25,11 +25,13 @@ without a message" nor "message without a business row" can happen.
 go get github.com/chimixiong/gorm-outbox
 ```
 
-- Go 1.22+, GORM 1.31.2+, MySQL 8.0+
+- Go 1.26+, GORM 1.31.2+, MySQL 8.0+
 - The library does not create databases or pools and takes no migration lock: `Writer.Migrate` creates
   the table and its `idx_outbox_claim` index (run it from a release job or a single instance); on
-  existing tables it adds missing columns and missing indexes, but does not alter existing index
-  definitions. InnoDB and manual column changes remain the caller responsibility
+  existing tables GORM `AutoMigrate` adds missing columns and indexes, and also aligns existing column
+  types and lengths to the model (for example `varchar(64)` becomes `varchar(128)`), which may trigger
+  `ALTER TABLE` on large tables. It does not alter existing index definitions. InnoDB and manual
+  column changes remain the caller responsibility
 
 ## Semantics first
 
@@ -38,9 +40,9 @@ go get github.com/chimixiong/gorm-outbox
 | Delivery | **At-least-once**. Duplicates are expected input, so consumers must be idempotent |
 | Ordering | **No ordering at all**, not even with a single instance or `Workers=1` |
 | Deduplication | Not done by the library. `Message.ID` is provided (monotonic within a table) |
-| Wakeups | An accelerator only: lost, duplicated or out-of-order signals are normal, and the system stays correct without them |
+| Wakeups | None. The Drainer polls on `IdleInterval`; latency has a floor of one interval |
 | Success | The row is deleted immediately, so table size tracks the current backlog only |
-| Failure | Exponential backoff with equal jitter. `Permanent(err)` goes straight to dead letters, as does `MaxAttempts` |
+| Failure | Exponential backoff with equal jitter. `Permanent(err)` goes straight to dead letters, as does reaching `MaxAttempts` total claims (first delivery included) |
 | Dead letters | Kept via `dead_at`, replayed manually with `Writer.Requeue` |
 | Not guaranteed | Exactly-once, delivery history, exact `ScheduledAt`, payload agreement with business tables |
 
@@ -56,11 +58,10 @@ flowchart TD
     BIZ["Business write"] --> TX["Same database transaction"]
     INSERT["Writer.Insert()<br/>INSERT outbox row"] --> TX
     TX -->|commit| OK["Transaction committed"]
-    OK --> NOTIFY["Notify()<br/>optional, may be lost"]
   end
 
   subgraph DRAIN [Delivery (Drainer)]
-    WAIT["Poll / wake up"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>lease + attempts+1"]
+    WAIT["Poll every IdleInterval"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>lease + attempts+1"]
     CLAIM --> PUB["Publisher.Publish(ctx, batch)<br/>outside the transaction, per-message results"]
     PUB --> RESULT{"Per-message result"}
     RESULT -->|success| DEL["DELETE<br/>delete on success"]
@@ -73,7 +74,6 @@ flowchart TD
   DB --> WAIT
   RETRY -. "scheduled_at due" .-> WAIT
   DEAD -. "manual Requeue" .-> WAIT
-  NOTIFY -. "accelerated wakeup" .-> WAIT
 ```
 
 The write side depends on the database only. Delivery-side or downstream failures affect latency,
@@ -91,7 +91,6 @@ import (
 
 	"github.com/chimixiong/gorm-outbox/outbox/drain"
 	"github.com/chimixiong/gorm-outbox/outbox/message"
-	"github.com/chimixiong/gorm-outbox/outbox/notify"
 	"github.com/chimixiong/gorm-outbox/outbox/publish"
 	"github.com/chimixiong/gorm-outbox/outbox/write"
 	"gorm.io/driver/mysql"
@@ -106,14 +105,13 @@ func main() {
 	ctx := context.Background()
 
 	// 1. Writer: it binds its own SQL layer from Table, and also owns table creation.
-	// The in-process subscriber is shared with the Drainer below; a separate instance would never be woken.
-	mem := notify.NewMemoryNotifySubscriber()
-	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"}, write.WithNotifier(mem))
+	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// Create the table (release job or a single instance; there is no migration lock).
+	// Create or upgrade the table (release job or a single instance; there is no migration lock).
+	// This example runs as a single process, so it calls Migrate on startup.
 	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
@@ -128,9 +126,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	w.Notify(ctx) // notify only after commit; losing it is fine, polling is the fallback
 
 	// 3. Deliver: same shape here, the Drainer binds its own SQL layer from the config.
+	// It polls on IdleInterval (1s by default); lower it if you need tighter latency.
 	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 			errs := make([]error, len(msgs))
@@ -139,7 +137,6 @@ func main() {
 			}
 			return errs
 		}),
-		drain.WithSubscriber(mem), // optional: same instance as the Writer's notifier
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -200,8 +197,10 @@ One `<name>_outbox` table per business flow, always with the same columns and in
 | `created_at` / `updated_at` | Row timestamps. `created_at` comes from the application clock (GORM autotime at insert); `updated_at` is written by the database clock (`NOW(3)`) on every claim and writeback, so the two columns can disagree when clocks drift. Neither is used for delivery decisions, and neither should drive alerting |
 
 The index is `idx_outbox_claim(route, dead_at, scheduled_at)`; time columns use `datetime(3)`.
-`Migrate` creates the index on new tables and adds it when it is missing on an existing table; it does
-not alter an existing index definition. Rebuild old indexes and drop the legacy `idx_outbox_dead` manually.
+`Migrate` creates the index on new tables and adds it when it is missing on an existing table; GORM
+`AutoMigrate` also aligns existing column types and lengths to the model, so expect `ALTER TABLE` on
+old tables. It does not alter an existing index definition. Rebuild old indexes and drop the legacy
+`idx_outbox_dead` manually.
 
 Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]{0,63}$` and stay within 64 characters.
 `NewWriter` and `NewDrainer` validate it at construction; `Migrate` and `Requeue` reuse the already-bound table.
@@ -211,11 +210,10 @@ Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]{0,63}$` and
 | Purpose | Symbols |
 | --- | --- |
 | Schema | `Writer.Migrate(ctx, db)` |
-| Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader`, `Insert`/`Notify` |
-| Deliver | `drain.NewDrainer`, `drain.WithSubscriber`, `Run`/`Close`/`RunOnce`/`RunOnceRoute` |
+| Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader`, `Insert` |
+| Deliver | `drain.NewDrainer`, `Run`/`Close`/`RunOnce`/`RunOnceRoute` |
 | Operate | `Writer.Requeue` to replay dead letters |
 | Adapt | `publish.Publisher`, `PublishFunc`, `PublishEach`, `Permanent`/`IsPermanent` |
-| Wakeups | `notify.NewMemoryNotifySubscriber`; Redis via `contrib/redisnotify.New` |
 | Logging | `log.Logger`, `log.SetLogger` |
 | Tracing | `contrib/otelprop` |
 
@@ -225,7 +223,7 @@ Table name rules: it must end with `_outbox`, match `^[a-z][a-z0-9_]{0,63}$` and
 again at construction. Each config declares its own `Table`, validated by its SQL layer when the writer
 or drainer is built.
 
-Ordinary settings live in `Config`; `WithNotifier` and `drain.WithSubscriber` are only for dependency injection.
+Ordinary settings live in `Config`; there are no dependency-injection options.
 
 The same defaults are listed as YAML for easy comparison: [`config/writer.yaml`](config/writer.yaml)
 and [`config/drainer.yaml`](config/drainer.yaml). The library does not read these files.
@@ -233,18 +231,17 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 | Field | Default | Notes |
 | --- | --- | --- |
 | `MaxPayload` (`write.Config`) | 65535 bytes | Per-message payload limit; capped by the MySQL `BLOB` column |
-| `NotifyLogInterval` (`write.Config`) | 10s | Rate limit window for notify failures |
 | `StoreLogInterval` (`drain.Config`) | 10s | Rate limit window for database errors |
 | `PublishLogInterval` (`drain.Config`) | 10s | Sampling window for per-message publish failure logs; every failure attempts a log, the window gates them |
-| `Workers` | 2 | Concurrent cycles |
+| `Workers` | 2 | Concurrent cycles, 1 to 100 |
 | `BatchSize` | 200 | Rows claimed per cycle, 1 to 1000 |
-| `IdleInterval` | 1s | Poll interval when there is no backlog |
+| `IdleInterval` | 1s | Poll interval when there is no backlog; the only delivery trigger |
 | `ErrorInterval` | 1s | Backoff after a failed claim |
 | `MinRetryInterval` | 25ms | Minimum gap when a full batch had failures |
 | `Lease` | 60s | Must be greater than `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | Per-batch context deadline (best effort), must be greater than 0 |
 | `WritebackTimeout` | 10s | Per-batch writeback budget; detached from `Run` cancellation, must be greater than 0 |
-| `MaxAttempts` | 30 | Reaching it moves the message to dead letters; must be in `[1, 1000]` |
+| `MaxAttempts` | 30 | Total claims including the first delivery; reaching it moves the message to dead letters. Must be in `[1, 1000]` |
 | `BackoffBase` / `BackoffMax` | 1s / 30s | Equal jitter lands in `[d/2, d)` |
 
 
@@ -255,9 +252,8 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 | `Insert(ctx, db, msg)` with a plain db | Ghost message: committed while the business row rolls back | `nil` is rejected; whether the handle is really a transaction is not checked at runtime, so the contract must be followed |
 | `Insert` with a transaction from another database instance | No cross-database atomicity; the message can commit independently | No; same-database atomicity is the caller responsibility |
 | `Insert` after the transaction committed | Back to dual writes; a database success with an outbox failure loses the message | No, code review only |
-| `write.Config.Table` differs from `drain.Config.Table` | Writing table A while the Drainer watches table B, nothing is delivered | No, compare startup logs |
+| `write.Config.Table` differs from `drain.Config.Table` | Writing table A while the Drainer watches table B, nothing is delivered | No, compare Writer/Drainer startup logs (both print `table`) |
 | `Message.Route` differs from `Config.Route` | Never delivered | No, startup logs plus `SELECT DISTINCT route` |
-| `Notify` inside the transaction | Consumers wake up and find nothing; after a rollback the signal was already sent | No, call it after commit |
 | Stuffing large blobs into the payload | Table bloat and permanent downstream failures | Yes, the write side rejects it |
 | Using `Claim` for inspection | Takes leases and burns `attempts`, disturbing delivery | No, use operational SQL |
 | Clearing the outbox by hand to roll back | Undelivered messages are lost | No, stop the Drainer instead |
@@ -330,9 +326,9 @@ timestamps. Delivery details are in [`deploy/README.md`](deploy/README.md).
 
 ## FAQ
 
-**Why is latency never zero?** Polling sets the floor, and `IdleInterval` defaults to 1s. Wiring up
-`notify` or `contrib/redisnotify` lets the write side push it into the millisecond range, but those
-signals may be lost.
+**Why is latency never zero?** Polling sets the floor, and `IdleInterval` defaults to 1s. This
+version has no wakeup path: lower `IdleInterval` if you need tighter latency, at the cost of more
+empty claims.
 
 **Why do I see duplicates?** That is at-least-once at work: a successful publish with a failed delete,
 an expired lease, or a crash right after publishing all cause a re-delivery. Make the consumer
@@ -355,8 +351,9 @@ in the payload or headers.
 ## Known trade-offs
 
 - MySQL only: no dialect abstraction. Non-MySQL connections fail when a MySQL-specific statement runs.
-- `Migrate` takes no migration lock: `AutoMigrate` is not safe under concurrency, so the caller must
-  run it from a single place.
+- `Migrate` takes no migration lock and is not purely additive: `AutoMigrate` also aligns existing
+  column types and lengths, so run it from a single place and review `ALTER TABLE` impact on large
+  tables.
 - One Drainer per route: start one Drainer per route value; several instances may share the same
   `(table, route)` because claims are guarded by `FOR UPDATE SKIP LOCKED` and leases.
 - Rows are deleted on success, so there is no delivery history.
@@ -376,13 +373,15 @@ in the payload or headers.
 ## Development and testing
 
 ```bash
-go test ./...                                    # unit tests, no database needed
+make check                                       # build, gofmt, lint (includes govet), vuln, unit tests
+make test                                        # unit tests only, no database needed
 OUTBOX_TEST_DSN='outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local' \
-  go test -race ./...                            # integration tests (MySQL must be running)
+  make test-integration                          # integration tests with -race (MySQL must be running)
 ```
 
-Integration tests skip themselves when `OUTBOX_TEST_DSN` is unset. Local setup, benchmarks, repository
-layout and the package graph live in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+`make lint` runs `golangci-lint`; `make vuln` runs `govulncheck`. Integration tests skip themselves
+when `OUTBOX_TEST_DSN` is unset. Local setup, benchmarks, repository layout and the package graph live
+in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 

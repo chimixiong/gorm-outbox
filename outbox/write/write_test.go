@@ -3,7 +3,6 @@ package write
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/chimixiong/gorm-outbox/internal/store"
 	"github.com/chimixiong/gorm-outbox/internal/testdb"
+	outboxlog "github.com/chimixiong/gorm-outbox/outbox/log"
 	"github.com/chimixiong/gorm-outbox/outbox/message"
 	"gorm.io/gorm"
 )
@@ -60,29 +60,9 @@ func countRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int6
 	return n
 }
 
-// newTestWriter 用给定表名构造 Writer，便于注入测试选项。
-func newTestWriter(table string, opts ...WriterOption) (*Writer, error) {
-	return NewWriter(&Config{Table: table}, opts...)
-}
-
-var errTestNotifier = errors.New("notifier failed")
-
-// captureNotifier 记录 Notify 调用次数、ctx 状态与截止时间，并可在调用时返回固定错误。
-type captureNotifier struct {
-	calls       int
-	table       string
-	errAtCall   error
-	deadline    time.Time
-	hasDeadline bool
-	err         error
-}
-
-func (c *captureNotifier) Notify(ctx context.Context, table string) error {
-	c.calls++
-	c.table = table
-	c.errAtCall = ctx.Err()
-	c.deadline, c.hasDeadline = ctx.Deadline()
-	return c.err
+// newTestWriter 用给定表名构造 Writer。
+func newTestWriter(table string) (*Writer, error) {
+	return NewWriter(&Config{Table: table})
 }
 
 // TestNewWriter 验证默认字段、默认 logger/limiter 和非法表名拒绝。
@@ -97,11 +77,8 @@ func TestNewWriter(t *testing.T) {
 	if w.cfg.MaxPayload != store.ModelLimit.Payload {
 		t.Fatalf("maxPayload = %d, want %d", w.cfg.MaxPayload, store.ModelLimit.Payload)
 	}
-	if w.notifier != nil {
-		t.Fatal("默认不应有 notifier")
-	}
-	if w.logger == nil || w.notifyLog == nil {
-		t.Fatal("默认 logger/limiter 不应为 nil")
+	if w.logger == nil {
+		t.Fatal("默认 logger 不应为 nil")
 	}
 
 	for _, table := range []string{"", "Orders_outbox", "orders", "_outbox"} {
@@ -118,21 +95,17 @@ func TestNewWriterNilConfig(t *testing.T) {
 	}
 }
 
-// TestWriterOptions 验证普通配置走 Config，依赖注入走 option。
-func TestWriterOptions(t *testing.T) {
-	n := &captureNotifier{}
+// TestNewWriterConfig 验证普通配置走 Config。
+func TestNewWriterConfig(t *testing.T) {
 	w, err := NewWriter(&Config{
 		Table:      "orders_outbox",
 		MaxPayload: 1024,
-	}, WithNotifier(n))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if w.cfg.MaxPayload != 1024 {
 		t.Fatalf("maxPayload = %d", w.cfg.MaxPayload)
-	}
-	if w.notifier != n {
-		t.Fatal("WithNotifier 未生效")
 	}
 }
 
@@ -145,14 +118,10 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.MaxPayload != store.ModelLimit.Payload {
 		t.Fatalf("MaxPayload = %d, want %d", cfg.MaxPayload, store.ModelLimit.Payload)
 	}
-	if cfg.NotifyLogInterval != 10*time.Second {
-		t.Fatalf("NotifyLogInterval = %s", cfg.NotifyLogInterval)
-	}
 
 	for _, cfg := range []Config{
 		{Table: "orders_outbox", MaxPayload: -1},
 		{Table: "orders_outbox", MaxPayload: store.ModelLimit.Payload + 1},
-		{Table: "orders_outbox", NotifyLogInterval: -1},
 		{Table: "bad"},
 	} {
 		if err := cfg.Validate(); err == nil {
@@ -176,6 +145,17 @@ func TestWriterInsertEmptyMessages(t *testing.T) {
 	}
 	if err := w.Insert(context.Background(), fakeTx()); err != nil {
 		t.Fatalf("空消息应直接返回 nil: %v", err)
+	}
+}
+
+// TestWriterInsertEmptyBatchNilTx 验证空批次也不能绕过 nil 事务句柄校验。
+func TestWriterInsertEmptyBatchNilTx(t *testing.T) {
+	w, err := newTestWriter("orders_outbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Insert(context.Background(), nil); err == nil {
+		t.Fatal("空批次 + nil tx 应报错")
 	}
 }
 
@@ -275,82 +255,33 @@ func TestWriterPayloadAtBlobLimit(t *testing.T) {
 	}
 }
 
-// TestWriterNotify 验证通知使用独立超时并去掉父 ctx 的取消。
-func TestWriterNotify(t *testing.T) {
-	n := &captureNotifier{}
-	w, err := newTestWriter("orders_outbox", WithNotifier(n))
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent, cancel := context.WithCancel(context.Background())
-	cancel() // 父 ctx 已取消；Notify 应使用 WithoutCancel 和 100ms 超时
-
-	w.Notify(parent)
-
-	if n.calls != 1 || n.table != "orders_outbox" {
-		t.Fatalf("Notify 调用 = %d, table = %q", n.calls, n.table)
-	}
-	if n.errAtCall != nil {
-		t.Fatalf("Notify 应脱掉父 ctx 的取消: %v", n.errAtCall)
-	}
-	if !n.hasDeadline {
-		t.Fatal("Notify 应设置超时")
-	}
-	if remaining := time.Until(n.deadline); remaining <= 0 || remaining > 120*time.Millisecond {
-		t.Fatalf("超时剩余 = %v, want ~100ms", remaining)
-	}
+// captureLogger 记录 Warn/Info 日志，用于断言启动日志。
+type captureLogger struct {
+	warns []string
+	infos []string
 }
-
-// TestWriterNotifyNilNotifier 验证未配置 notifier 时 Notify 是空操作。
-func TestWriterNotifyNilNotifier(t *testing.T) {
-	w, err := newTestWriter("orders_outbox")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.Notify(context.Background()) // 不应 panic
-}
-
-// TestWriterNotifyFailureIsSilent 验证通知失败不影响调用方。
-func TestWriterNotifyFailureIsSilent(t *testing.T) {
-	n := &captureNotifier{err: errTestNotifier}
-	w, err := newTestWriter("orders_outbox", WithNotifier(n))
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.Notify(context.Background()) // 失败只记日志，不 panic、不影响调用方
-	if n.calls != 1 {
-		t.Fatalf("calls = %d", n.calls)
-	}
-}
-
-// captureLogger 记录 Warn 日志，用于断言通知失败日志的限流。
-type captureLogger struct{ warns []string }
 
 func (l *captureLogger) Debug(string, ...any) {}
-func (l *captureLogger) Info(string, ...any)  {}
+func (l *captureLogger) Info(msg string, _ ...any) {
+	l.infos = append(l.infos, msg)
+}
 func (l *captureLogger) Error(string, ...any) {}
 func (l *captureLogger) Warn(msg string, _ ...any) {
 	l.warns = append(l.warns, msg)
 }
 
-// TestWriterNotifyLogRateLimit 验证通知失败日志按 NotifyLogInterval 限流。
-func TestWriterNotifyLogRateLimit(t *testing.T) {
-	n := &captureNotifier{err: errTestNotifier}
-	w, err := NewWriter(&Config{Table: "orders_outbox", NotifyLogInterval: time.Hour}, WithNotifier(n))
-	if err != nil {
+// TestNewWriterLogsStartup 验证 NewWriter 打印 table，供运维对比 Writer 与 Drainer 的启动日志。
+func TestNewWriterLogsStartup(t *testing.T) {
+	old := outboxlog.DefaultLogger()
+	defer outboxlog.SetLogger(old)
+
+	logger := &captureLogger{}
+	outboxlog.SetLogger(logger)
+	if _, err := newTestWriter("orders_outbox"); err != nil {
 		t.Fatal(err)
 	}
-	logger := &captureLogger{}
-	w.logger = logger
-
-	w.Notify(context.Background())
-	w.Notify(context.Background())
-
-	if n.calls != 2 {
-		t.Fatalf("Notify 调用 = %d, want 2", n.calls)
-	}
-	if len(logger.warns) != 1 {
-		t.Fatalf("失败日志条数 = %d, want 1（按 NotifyLogInterval 限流）", len(logger.warns))
+	if len(logger.infos) != 1 || !strings.Contains(logger.infos[0], "写入器就绪") {
+		t.Fatalf("启动日志 = %v", logger.infos)
 	}
 }
 
@@ -398,13 +329,12 @@ func TestWriterInsert(t *testing.T) {
 		}
 	}
 
-	// 显式事务并在提交后 Notify。
+	// 显式事务提交后行落库。
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return w.Insert(ctx, tx, message.NewMessage([]byte("z"), message.WithRoute("r")))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	w.Notify(ctx)
 	if n := countRows(t, db, table, "1 = 1"); n != 2 {
 		t.Fatalf("显式事务后行数 = %d", n)
 	}
@@ -473,11 +403,10 @@ func TestWriterMigrate(t *testing.T) {
 	}
 }
 
-// TestWriterRequeue 是集成测试：死信可被重放，带租约的死信被拒绝，非死信 0 行生效，ctx 取消时返回错误且均不通知。
+// TestWriterRequeue 是集成测试：死信可被重放，带租约的死信被拒绝，非死信 0 行生效，ctx 取消时返回错误。
 func TestWriterRequeue(t *testing.T) {
 	db, table := setupTable(t)
-	notifier := &captureNotifier{}
-	w, err := newTestWriter(table, WithNotifier(notifier))
+	w, err := newTestWriter(table)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,11 +445,8 @@ func TestWriterRequeue(t *testing.T) {
 	if c := countRows(t, db, table, "id = ? AND dead_at IS NOT NULL", ids[1]); c != 1 {
 		t.Fatalf("带租约的死信不应被改动: %d", c)
 	}
-	if notifier.calls != 1 {
-		t.Fatalf("重放后应触发 Notify, calls = %d", notifier.calls)
-	}
 
-	// 普通待投递行不是死信：0 行生效，且不应触发 Notify。
+	// 普通待投递行不是死信：0 行生效。
 	pending := store.Model{Route: "r", Payload: []byte("pending"), ScheduledAt: time.Now()}
 	if err := db.Table(table).Create(&pending).Error; err != nil {
 		t.Fatalf("插入待投递行: %v", err)
@@ -528,17 +454,11 @@ func TestWriterRequeue(t *testing.T) {
 	if n, err := w.Requeue(ctx, db, pending.ID); err != nil || n != 0 {
 		t.Fatalf("非死信 Requeue = %d, %v，期望 0 行且无错误", n, err)
 	}
-	if notifier.calls != 1 {
-		t.Fatalf("0 行重放不应触发 Notify, calls = %d", notifier.calls)
-	}
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := w.Requeue(canceled, db, ids...); err == nil {
 		t.Fatal("ctx 取消时 Requeue 应返回错误")
-	}
-	if notifier.calls != 1 {
-		t.Fatalf("失败的重放不应触发 Notify, calls = %d", notifier.calls)
 	}
 }
 

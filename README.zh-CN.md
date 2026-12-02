@@ -9,8 +9,8 @@
 它解决的是双写不一致。先写库再发消息，发消息失败消息就丢了；先发消息再写库，事务回滚了消息已经飞出去。把消息写进业务库的同一个事务，再由后台进程投递，就不会出现"有业务行没消息"或"有消息没业务行"。
 
 - 单表即队列：每个业务流一张 `<name>_outbox`，领取用 `FOR UPDATE SKIP LOCKED` 加租约，多实例天然协作
-- 无中间件依赖：核心包只依赖 GORM 与标准库，Kafka、Redis、HTTP 都是可选适配器
-- 唤醒只做加速：不接 Redis 也能跑，接了只是把最低延迟从"一个轮询间隔"降到毫秒级
+- 无中间件依赖：核心包只依赖 GORM 与标准库，Kafka、HTTP 由示例适配器展示
+- 纯轮询：Drainer 每隔 `IdleInterval` 自己去领一次到期行，没有推送、webhook 或 broker 唤醒需要运维
 
 ## 安装
 
@@ -18,8 +18,8 @@
 go get github.com/chimixiong/gorm-outbox
 ```
 
-- Go 1.22+、GORM 1.31.2+、MySQL 8.0+
-- 库不建库、不建连接池、不提供迁移锁：表由 `Writer.Migrate` 建（发布任务或单实例执行），建表时同时创建 `idx_outbox_claim` 索引；对已有表会补齐缺失的列与索引，但不修改已有索引定义。InnoDB 与手工列变更仍由调用方负责
+- Go 1.26+、GORM 1.31.2+、MySQL 8.0+
+- 库不建库、不建连接池、不提供迁移锁：表由 `Writer.Migrate` 建（发布任务或单实例执行），建表时同时创建 `idx_outbox_claim` 索引；对已有表，GORM `AutoMigrate` 会补齐缺失的列与索引，也会按 Model 校正已有列的类型与长度（例如把 `varchar(64)` 改成 `varchar(128)`），大表上可能触发 `ALTER TABLE`；不修改已有索引定义。InnoDB 与手工列变更仍由调用方负责
 
 ## 语义契约（先读）
 
@@ -28,9 +28,9 @@ go get github.com/chimixiong/gorm-outbox
 | 投递语义 | **at-least-once**；重复投递是正常输入，消费端必须幂等 |
 | 顺序 | **不保证任何顺序**，包括单实例、`Workers=1` |
 | 去重 | 组件不做；提供 `Message.ID`（表内单调递增） |
-| 唤醒 | 只是加速器：丢失、重复、乱序都正常，关掉后系统仍然正确 |
+| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
 | 成功 | 行立即删除；表规模只与当前积压相关 |
-| 失败 | 指数退避加 equal jitter；`Permanent(err)` 立即死信；达 `MaxAttempts` 死信 |
+| 失败 | 指数退避加 equal jitter；`Permanent(err)` 立即死信；Claim 总次数（含首次投递）达 `MaxAttempts` 死信 |
 | 死信 | 通过 `dead_at` 保留，人工 `Writer.Requeue` 重放 |
 | 不保证 | exactly-once、投递历史、`ScheduledAt` 精确性、payload 与业务表内容一致 |
 
@@ -44,11 +44,10 @@ flowchart TD
     BIZ["业务写入"] --> TX["同一个数据库事务"]
     INSERT["Writer.Insert()<br/>INSERT outbox 行"] --> TX
     TX -->|commit| OK["事务提交"]
-    OK --> NOTIFY["Notify()<br/>可选唤醒，可丢"]
   end
 
   subgraph DRAIN [投递方（Drainer）]
-    WAIT["轮询 / 被唤醒"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>打租约 + attempts+1"]
+    WAIT["按 IdleInterval 轮询"] --> CLAIM["Claim<br/>FOR UPDATE SKIP LOCKED<br/>打租约 + attempts+1"]
     CLAIM --> PUB["Publisher.Publish(ctx, batch)<br/>事务外，逐条回执"]
     PUB --> RESULT{"每条结果"}
     RESULT -->|成功| DEL["DELETE<br/>成功即删"]
@@ -61,7 +60,6 @@ flowchart TD
   DB --> WAIT
   RETRY -. "scheduled_at 到期" .-> WAIT
   DEAD -. "人工 Requeue" .-> WAIT
-  NOTIFY -. "加速唤醒" .-> WAIT
 ```
 
 写入侧只依赖数据库。投递侧或下游故障只会影响投递延迟，不会让消息静默丢失；重复投递由消费端幂等吸收。
@@ -78,7 +76,6 @@ import (
 
 	"github.com/chimixiong/gorm-outbox/outbox/drain"
 	"github.com/chimixiong/gorm-outbox/outbox/message"
-	"github.com/chimixiong/gorm-outbox/outbox/notify"
 	"github.com/chimixiong/gorm-outbox/outbox/publish"
 	"github.com/chimixiong/gorm-outbox/outbox/write"
 	"gorm.io/driver/mysql"
@@ -93,14 +90,13 @@ func main() {
 	ctx := context.Background()
 
 	// 1. 写入器：按 Table 自己绑定 SQL 层，建表也由它提供接口
-	// 进程内订阅实例必须与下面的 Drainer 共用，否则写侧通知永远不会被收到。
-	mem := notify.NewMemoryNotifySubscriber()
-	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"}, write.WithNotifier(mem))
+	w, err := write.NewWriter(&write.Config{Table: "orders_outbox"})
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// 建表（发布任务或单实例执行；库不提供迁移锁）
+	// 建表或升级结构（发布任务或单实例执行；库不提供迁移锁）
+	// 本示例以单进程运行，所以在启动路径调用 Migrate。
 	if err := w.Migrate(ctx, db); err != nil {
 		log.Fatal(err)
 	}
@@ -115,9 +111,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	w.Notify(ctx) // 事务提交成功后再通知；通知可丢，轮询兜底
 
 	// 3. 投递：同样只给配置和 db，Drainer 自己绑定 SQL 层
+	// 它按 IdleInterval 轮询（默认 1s），想要更低延迟就调小它。
 	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 			errs := make([]error, len(msgs))
@@ -126,7 +122,6 @@ func main() {
 			}
 			return errs
 		}),
-		drain.WithSubscriber(mem), // 可选：与 Writer 的通知器共用同一实例
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -182,7 +177,9 @@ _ = d.Close(closeCtx)
 | `created_at` / `updated_at` | 行时间戳。`created_at` 来自应用时钟（插入时 GORM autotime 写入）；`updated_at` 在每次领取与写回时由数据库时钟 `NOW(3)` 写入。两者时钟源不同，应用时钟偏移时两列会互相矛盾。投递判断不用它们，也不要用它们做告警 |
 
 索引为 `idx_outbox_claim(route, dead_at, scheduled_at)`，时间列 `datetime(3)`。
-新表由 `Migrate` 直接创建索引；已有表缺少该索引时会补建，但不修改已有索引定义。旧索引 `(route, scheduled_at)` 需要手工重建，旧 `idx_outbox_dead` 需要手工删除。
+新表由 `Migrate` 直接创建索引；已有表缺少该索引时会补建；GORM `AutoMigrate` 也会按 Model 校正
+已有列的类型与长度，旧表上要预期 `ALTER TABLE`。它不修改已有索引定义。旧索引
+`(route, scheduled_at)` 需要手工重建，旧 `idx_outbox_dead` 需要手工删除。
 
 表名规则：必须以 `_outbox` 结尾，`^[a-z][a-z0-9_]{0,63}$`，最长 64 字符。`NewWriter` 与 `NewDrainer` 在构造时校验；`Migrate` 与 `Requeue` 使用已绑定的表，不再接收表名。
 
@@ -191,11 +188,10 @@ _ = d.Close(closeCtx)
 | 角色 | 符号 |
 | --- | --- |
 | 建表 | `Writer.Migrate(ctx, db)` |
-| 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader`、`Insert`/`Notify` |
-| 投递 | `drain.NewDrainer`、`drain.WithSubscriber`、`Run`/`Close`/`RunOnce`/`RunOnceRoute` |
+| 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader`、`Insert` |
+| 投递 | `drain.NewDrainer`、`Run`/`Close`/`RunOnce`/`RunOnceRoute` |
 | 运维 | `Writer.Requeue` 重放死信 |
 | 适配 | `publish.Publisher`、`PublishFunc`、`PublishEach`、`Permanent`/`IsPermanent` |
-| 唤醒 | `notify.NewMemoryNotifySubscriber`；Redis 用 `contrib/redisnotify.New` |
 | 日志 | `log.Logger`、`log.SetLogger` |
 | 链路追踪 | `contrib/otelprop` |
 
@@ -203,25 +199,24 @@ _ = d.Close(closeCtx)
 
 `write.Config.Validate()` 与 `drain.Config.Validate()` 负责补齐默认值并校验，构造时会再调一次。两个 `Config` 各自声明 `Table`，由各自的 SQL 层在构造时校验。
 
-普通配置项写进 `Config`；`WithNotifier`、`drain.WithSubscriber` 只用于依赖注入。
+普通配置项写进 `Config`；没有依赖注入选项。
 
 同样的默认值另有一份 YAML 参照：[`config/writer.yaml`](config/writer.yaml)、[`config/drainer.yaml`](config/drainer.yaml)。库不读配置文件，这两个文件只用于对照。
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `MaxPayload`（`write.Config`） | 65535 字节 | 单条 payload 上限，受 MySQL `BLOB` 列限制 |
-| `NotifyLogInterval`（`write.Config`） | 10s | 通知失败日志限流窗口 |
 | `StoreLogInterval`（`drain.Config`） | 10s | 数据库错误日志限流窗口 |
 | `PublishLogInterval`（`drain.Config`） | 10s | 投递失败逐条日志的采样窗口；每条失败都尝试记录，由窗口限流 |
-| `Workers` | 2 | 并发轮次数 |
+| `Workers` | 2 | 并发轮次数，1 到 100 |
 | `BatchSize` | 200 | 单轮领取上限，1 到 1000 |
-| `IdleInterval` | 1s | 无积压时的轮询间隔 |
+| `IdleInterval` | 1s | 无积压时的轮询间隔，也是唯一的投递触发源 |
 | `ErrorInterval` | 1s | 领取失败后的退避 |
 | `MinRetryInterval` | 25ms | 满批但有失败时的最小间隔 |
 | `Lease` | 60s | 必须大于 `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | 单批投递的 ctx 截止（尽力而为），必须大于 0 |
 | `WritebackTimeout` | 10s | 单批写回预算；脱离 Run 取消，必须大于 0 |
-| `MaxAttempts` | 30 | 达上限进死信；必须在 [1, 1000] |
+| `MaxAttempts` | 30 | Claim 总次数上限（含首次投递），达上限进死信；必须在 [1, 1000] |
 | `BackoffBase` / `BackoffMax` | 1s / 30s | equal jitter 落在 `[d/2, d)` |
 
 
@@ -232,9 +227,8 @@ _ = d.Close(closeCtx)
 | `Insert(ctx, db, msg)` 传普通 db | 幽灵消息（消息已提交、业务可能回滚） | `nil` 会报错；但"是不是真的处在事务里"不做运行时检查，必须遵守事务契约 |
 | `Insert` 传入另一数据库实例的事务 | 没有跨库原子性，消息可能独立提交 | 不能；同库原子性由调用方保证 |
 | 事务提交之后才 `Insert` | 回到双写，写库成功、outbox 失败即丢失 | 不能，只能靠代码评审 |
-| `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比启动日志 |
+| `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比 Writer/Drainer 启动日志（都会打印 `table`） |
 | `Message.Route` 不等于 `Config.Route` | 永远不投 | 不能，靠启动日志与 `SELECT DISTINCT route` |
-| 事务里 `Notify` | 消费者空跑；回滚后通知已发出 | 不能，约定在提交后再调用 |
 | 把大文件塞进 payload | 表膨胀、下游永久失败 | 能，写侧拒绝 |
 | 用 `Claim` 做巡检 | 打租约并烧 `attempts`，干扰投递 | 不能，改用运维 SQL |
 | 用手写 SQL 清空 outbox 来回滚 | 丢掉未投递消息 | 不能，停掉 Drainer 即可 |
@@ -297,7 +291,8 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 
 ## 常见问题
 
-**延迟为什么不是 0？** 轮询决定最低延迟，`IdleInterval` 默认 1s。接上 `notify` 或 `contrib/redisnotify` 后，写侧通知能把延迟压到毫秒级，但通知本身可丢。
+**延迟为什么不是 0？** 轮询决定最低延迟，`IdleInterval` 默认 1s。本版本没有唤醒通道；
+需要更低延迟就调小 `IdleInterval`，代价是更多空 Claim。
 
 **为什么收到重复消息？** at-least-once 的必然结果：投递成功但删除失败、租约过期被重领、进程在投递后崩溃，都会重投。按 `Message.ID` 做幂等即可。
 
@@ -312,7 +307,7 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 ## 已知取舍
 
 - 只绑定 MySQL：不做方言抽象，非 MySQL 连接在真正执行 MySQL 语句时报错
-- `Migrate` 不提供迁移锁：`AutoMigrate` 不是并发安全的，调用方必须保证单点执行
+- `Migrate` 不提供迁移锁，也不是纯增量：`AutoMigrate` 会按 Model 校正已有列类型与长度，必须单点执行，并在大表上评估 `ALTER TABLE` 影响
 - 一个 Drainer 只认一条 route：每个 route 值起一个 Drainer；同一 `(表, route)` 可以起多个实例，靠 `FOR UPDATE SKIP LOCKED` 与租约协作。
 - 成功即删：没有投递历史
 - `PublishTimeout` 是尽力而为：防重复靠租约加 `attempts` 栅栏
@@ -326,12 +321,14 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 ## 开发与测试
 
 ```bash
-go test ./...                                    # 单元测试，无需数据库
+make check                                       # 构建、gofmt、lint（含 govet）、vuln、单元测试
+make test                                        # 只跑单元测试，无需数据库
 OUTBOX_TEST_DSN='outbox:outbox@tcp(127.0.0.1:3306)/outbox_test?charset=utf8mb4&parseTime=True&loc=Local' \
-  go test -race ./...                            # 集成测试（需先起 MySQL）
+  make test-integration                          # 带 -race 的集成测试（需先起 MySQL）
 ```
 
-集成测试在 `OUTBOX_TEST_DSN` 未设置时自动跳过。本地环境、基准测试、工程结构与包依赖图见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+`make lint` 运行 `golangci-lint`，`make vuln` 运行 `govulncheck`。集成测试在 `OUTBOX_TEST_DSN` 未设置时自动跳过。
+本地环境、基准测试、工程结构与包依赖图见 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md)。
 
 ## License
 
