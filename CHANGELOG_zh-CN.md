@@ -30,8 +30,6 @@
 
 ### 变更
 
-- `Config.BackoffBase` 不能小于 1ms：`scheduled_at` 是 `datetime(3)` 列，更短的退避会与当前毫秒
-  重合，等效于立即重试。
 - CI 覆盖 MySQL 8.0 与 8.4，并新增 `golangci-lint` 与 `govulncheck` 检查。
 
 ### 修复

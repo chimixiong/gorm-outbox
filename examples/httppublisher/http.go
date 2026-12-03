@@ -63,8 +63,8 @@ func (p *Publisher) publishOne(ctx context.Context, msg *message.Message) error 
 		return fmt.Errorf("http 投递失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// 读完响应体，避免大于缓冲区时连接无法复用；读取受 ctx 截止约束。
-	_, _ = io.Copy(io.Discard, resp.Body)
+	// 限读 4 KiB 丢弃响应体：响应较小则连接可复用，超大响应不会拖住连接回收；读取受 ctx 截止约束。
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:

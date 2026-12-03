@@ -702,7 +702,8 @@ func TestDrainerPublisherContractViolations(t *testing.T) {
 	}
 }
 
-// TestDrainerCloseBeforeRun 验证 Close 先于 Run 时，Run 直接返回 context.Canceled，不再启动。
+// TestDrainerCloseBeforeRun 验证 Close 先于 Run 时，Run 直接返回 context.Canceled，不再启动；
+// 之后再 Close 必须立即返回，不能阻塞在 Run 永远不会 close 的 ready 上。
 func TestDrainerCloseBeforeRun(t *testing.T) {
 	d, err := newDrainer(drainerCfg("orders_outbox"), nil, &fakeStore{},
 		publish.PublishFunc(func(context.Context, []*message.Message) []error { return nil }))
@@ -714,6 +715,11 @@ func TestDrainerCloseBeforeRun(t *testing.T) {
 	}
 	if err := d.Run(context.Background()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run after Close = %v, want context.Canceled", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := d.Close(ctx); err != nil {
+		t.Fatalf("第二次 Close = %v, want nil", err)
 	}
 }
 
