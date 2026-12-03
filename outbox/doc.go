@@ -5,8 +5,8 @@
 //
 //   - at-least-once：消息可能重复投递，消费端幂等是硬前提。
 //   - 不保证任何投递顺序：包括单实例、Workers 为 1。需要顺序时用 Message.ID 做消费端重组。
-//   - 组件不做去重；Message.ID 供消费端去重或重组。
-//   - 只靠轮询：Drainer 按 IdleInterval 周期性 Claim，本库不提供唤醒/推送机制。
+//   - 组件不做去重；Message.ID 供消费端去重或重组，但不保证跨主切换后严格单调。
+//   - 只靠轮询：Drainer 未领满一批时按 IdleInterval Claim，本库不提供唤醒/推送机制。
 //   - 不保证 exactly-once、投递历史、ScheduledAt 的精确性（只保证不早于）。
 //   - 成功即删；死信通过 dead_at 保留，需人工 Writer.Requeue 重放。
 //
@@ -15,8 +15,9 @@
 //	outbox/message  Message、Header、MessageOption
 //	outbox/write    Config、Writer（建表、事务内写入、死信重放）
 //	outbox/drain    Config、Drainer（领取、投递、写回）
-//	outbox/publish  Publisher、Permanent
-//	outbox/log      Logger、SetLogger
+//	outbox/publish  Publisher、PublishEach、Permanent
+//	outbox/log      Logger、SetLogger、Limiter
+//	outbox/contrib/otelprop  traceparent 与 tracestate 传播（可选）
 //
 // SQL 层是 internal/store，不对外：Writer 与 Drainer 各自按 Config.Table 建一个
 // Store 并持有它，调用方只需要提供 db。

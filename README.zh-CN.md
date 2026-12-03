@@ -10,7 +10,7 @@
 
 - 单表即队列：每个业务流一张 `<name>_outbox`，领取用 `FOR UPDATE SKIP LOCKED` 加租约，多实例天然协作
 - 无中间件依赖：核心包只依赖 GORM 与标准库，Kafka、HTTP 由示例适配器展示
-- 纯轮询：Drainer 每隔 `IdleInterval` 自己去领一次到期行，没有推送、webhook 或 broker 唤醒需要运维
+- 纯轮询：Drainer 按 `IdleInterval` 领取到期行（满批且全部投递成功会立即继续下一轮），没有推送、webhook 或 broker 唤醒需要运维
 
 ## 安装
 
@@ -28,9 +28,9 @@ go get github.com/chimixiong/gorm-outbox
 | 投递语义 | **at-least-once**；重复投递是正常输入，消费端必须幂等 |
 | 顺序 | **不保证任何顺序**，包括单实例、`Workers=1` |
 | 去重 | 组件不做；提供 `Message.ID`（单表自增，通常递增；跨主切换或手工修复后不保证严格单调） |
-| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
+| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询；空闲时新消息最多等一个间隔，满批且全部成功会立即进入下一轮 |
 | 成功 | 行立即删除；表规模只与当前积压相关 |
-| 失败 | 指数退避加 equal jitter；`Permanent(err)` 立即死信；Claim 总次数（含首次投递）达 `MaxAttempts` 死信 |
+| 失败 | 指数退避加 equal jitter；`Permanent(err)` 立即死信；Claim 总次数（含首次投递）达 `MaxAttempts` 且本次仍失败才死信 |
 | 死信 | 通过 `dead_at` 保留，人工 `Writer.Requeue` 重放 |
 | 不保证 | exactly-once、投递历史、`ScheduledAt` 精确性、payload 与业务表内容一致 |
 
@@ -113,7 +113,7 @@ func main() {
 	}
 
 	// 3. 投递：同样只给配置和 db，Drainer 自己绑定 SQL 层
-	// 它按 IdleInterval 轮询（默认 1s），想要更低延迟就调小它。
+	// 空闲时它按 IdleInterval 轮询（默认 1s），想要更低延迟就调小它。
 	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 			errs := make([]error, len(msgs))
@@ -155,7 +155,7 @@ _ = d.Close(closeCtx)
 
 可运行示例：
 
-- [`examples/httppublisher`](examples/httppublisher)：HTTP 端点适配器（4xx 永久失败分类）
+- [`examples/httppublisher`](examples/httppublisher)：HTTP 端点适配器（4xx 永久失败，408/425/429 除外）
 - [`examples/handlerpublisher`](examples/handlerpublisher)：进程内 handler 分发
 - [`examples/kafkapublisher`](examples/kafkapublisher)：franz-go 适配器（逐条归因、透传 ID）
 - [`examples/workerservice`](examples/workerservice)：与进程生命周期的约 25 行对接
@@ -174,7 +174,7 @@ _ = d.Close(closeCtx)
 | `locked_until` | 领取租约；崩溃后自动过期 |
 | `last_error` | 最近失败原因（按字符截断到 512） |
 | `dead_at` | 死信标记；死信行 `scheduled_at` 通过数据库时钟推到 100 年后 |
-| `created_at` / `updated_at` | 行时间戳。`created_at` 来自应用时钟（插入时 GORM autotime 写入）；`updated_at` 在每次领取与写回时由数据库时钟 `NOW(3)` 写入。两者时钟源不同，应用时钟偏移时两列会互相矛盾。投递判断不用它们，也不要用它们做告警 |
+| `created_at` / `updated_at` | 行时间戳。插入时两者都由 GORM autotime 用应用时钟写入；之后每次领取与写回都用数据库时钟 `NOW(3)` 覆盖 `updated_at`，应用时钟偏移时两列会互相矛盾。投递判断不用它们，也不要用它们做告警 |
 
 索引为 `idx_outbox_claim(route, dead_at, scheduled_at)`，时间列 `datetime(3)`。
 新表由 `Migrate` 直接创建索引；已有表缺少该索引时会补建；GORM `AutoMigrate` 也会按 Model 校正
@@ -192,7 +192,7 @@ _ = d.Close(closeCtx)
 | 角色 | 符号 |
 | --- | --- |
 | 建表 | `Writer.Migrate(ctx, db)` |
-| 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader`、`Insert` |
+| 写入 | `write.NewWriter`、`message.NewMessage` 加 `WithRoute/WithHeader/WithHeaders`、`Insert` |
 | 投递 | `drain.NewDrainer`、`Run`/`Close` |
 | 运维 | `Writer.Requeue` 重放死信 |
 | 适配 | `publish.Publisher`、`PublishFunc`、`PublishEach`、`Permanent`/`IsPermanent` |
@@ -214,14 +214,14 @@ _ = d.Close(closeCtx)
 | `PublishLogInterval`（`drain.Config`） | 10s | 投递失败逐条日志的采样窗口；每条失败都尝试记录，由窗口限流 |
 | `Workers` | 2 | 并发轮次数，1 到 100 |
 | `BatchSize` | 200 | 单轮领取上限，1 到 1000 |
-| `IdleInterval` | 1s | 无积压时的轮询间隔，也是唯一的投递触发源 |
+| `IdleInterval` | 1s | 未领满一批时的轮询间隔（含无积压）；满批且全部成功会立即进入下一轮 |
 | `ErrorInterval` | 1s | 领取失败后的退避 |
 | `MinRetryInterval` | 25ms | 满批但有失败时的最小间隔 |
 | `Lease` | 60s | 必须大于 `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | 单批投递的 ctx 截止（尽力而为），必须大于 0 |
 | `WritebackTimeout` | 10s | 单批写回预算；脱离 Run 取消，必须大于 0 |
-| `MaxAttempts` | 30 | Claim 总次数上限（含首次投递），达上限进死信；必须在 [1, 1000] |
-| `BackoffBase` / `BackoffMax` | 1s / 30s | equal jitter 落在 `[d/2, d)` |
+| `MaxAttempts` | 30 | Claim 总次数上限（含首次投递），达上限且本次仍失败才进死信；必须在 [1, 1000] |
+| `BackoffBase` / `BackoffMax` | 1s / 30s | equal jitter 落在 `[d/2, d)`；`BackoffBase` 不能小于 1ms（`datetime(3)` 精度） |
 
 
 ## 误用清单
@@ -232,7 +232,7 @@ _ = d.Close(closeCtx)
 | `Insert` 传入另一数据库实例的事务 | 没有跨库原子性，消息可能独立提交 | 不能；同库原子性由调用方保证 |
 | 事务提交之后才 `Insert` | 回到双写，写库成功、outbox 失败即丢失 | 不能，只能靠代码评审 |
 | `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比 Writer/Drainer 启动日志（都会打印 `table`） |
-| `Message.Route` 不等于 `Config.Route` | 永远不投；但按列 collation 比较相等时例外（`_ci` collation 下大小写变体） | 不能，靠启动日志与 `SELECT DISTINCT route` |
+| `Message.Route` 与 `Config.Route` 按字节不同 | 通常不投；若列 collation 认为相等仍会投（`_ci` 下大小写变体） | 不能，靠启动日志与 `SELECT DISTINCT route` |
 | 把大文件塞进 payload | 表膨胀、下游永久失败 | 能，写侧拒绝 |
 | 用 `Claim` 做巡检 | 打租约并烧 `attempts`，干扰投递 | 不能，改用运维 SQL |
 | 用手写 SQL 清空 outbox 来回滚 | 丢掉未投递消息 | 不能，停掉 Drainer 即可 |
@@ -297,7 +297,8 @@ DSN 必须 `parseTime=true`，`loc` 建议与 MySQL 会话时区一致。首投 
 
 ## 常见问题
 
-**延迟为什么不是 0？** 轮询决定最低延迟，`IdleInterval` 默认 1s。本版本没有唤醒通道；
+**延迟为什么不是 0？** worker 空闲时会在下一次 Claim 前等待 `IdleInterval`（默认 1s），所以在上次
+空 Claim 之后写入的消息最多等一个间隔；满批且全部投递成功会立即进入下一轮。本版本没有唤醒通道，
 需要更低延迟就调小 `IdleInterval`，代价是更多空 Claim。
 
 **为什么收到重复消息？** at-least-once 的必然结果：投递成功但删除失败、租约过期被重领、进程在投递后崩溃，都会重投。按 `Message.ID` 做幂等即可。

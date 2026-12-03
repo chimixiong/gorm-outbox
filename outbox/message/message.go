@@ -15,7 +15,8 @@ type Header struct {
 // 写侧只需填 Route / Payload，Headers 可选；ID 与 Attempts 由数据库和领取过程提供，
 // 写侧不应关心。写侧不能指定 ScheduledAt，Insert 也不返回生成的 ID。
 type Message struct {
-	// ID 由数据库生成；消费端可用它去重或重组顺序。
+	// ID 由数据库生成，单表自增序列通常递增，但跨主切换或手工修复后不保证严格单调；
+	// 消费端可用它去重或重组顺序。
 	ID int64
 	// Route 是目的地，必填；Drainer 只领取与自身 Config.Route 相同的行。
 	Route string

@@ -117,6 +117,7 @@ func TestConfigValidationErrors(t *testing.T) {
 		{"max attempts negative", func(c *Config) { c.MaxAttempts = -1 }},
 		{"max attempts above cap", func(c *Config) { c.MaxAttempts = 1001 }},
 		{"backoff base negative", func(c *Config) { c.BackoffBase = -time.Second }},
+		{"backoff base below millisecond", func(c *Config) { c.BackoffBase = 500 * time.Microsecond }},
 		{"backoff max below base", func(c *Config) { c.BackoffBase = time.Second; c.BackoffMax = 500 * time.Millisecond }},
 	}
 	for _, tc := range cases {
@@ -144,6 +145,7 @@ func TestConfigBoundaryValues(t *testing.T) {
 		{"batch 1000", func(c *Config) { c.BatchSize = 1000 }},
 		{"max attempts 1", func(c *Config) { c.MaxAttempts = 1 }},
 		{"max attempts at cap", func(c *Config) { c.MaxAttempts = 1000 }},
+		{"backoff base at millisecond", func(c *Config) { c.BackoffBase = time.Millisecond; c.BackoffMax = time.Second }},
 		{"backoff max equals base", func(c *Config) { c.BackoffBase = time.Second; c.BackoffMax = time.Second }},
 		{"lease just above publish plus writeback", func(c *Config) {
 			c.Lease = 40*time.Second + time.Nanosecond

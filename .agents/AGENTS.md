@@ -20,7 +20,7 @@ outbox/                  对外库
   drain/                 Drainer：Claim、Publisher 调用、写回、退避/死信
   publish/               Publisher 契约、Permanent/IsPermanent、PublishEach
   log/                   Logger 抽象、SetLogger、限流器
-  contrib/otelprop/      traceparent 传播
+  contrib/otelprop/      traceparent 与 tracestate 传播
   skills/                给 AI 编程用的 skill（公开 API 变更时同步）
 internal/store/          唯一 SQL 层：Model、Migrate、Insert/Claim/Delete/RetryLater/DeadLetter/Requeue
 internal/testdb/         集成测试 DSN 与连接复用

@@ -49,7 +49,7 @@ outbox/                 core packages (GORM plus the standard library only)
   write/                Config / Writer (in-transaction writes)
   publish/              Publisher / Permanent
   log/                  Logger / SetLogger
-  contrib/otelprop/     traceparent propagation (otel)
+  contrib/otelprop/     traceparent and tracestate propagation (otel)
   skills/               skills for AI coding assistants (kept in sync with public API changes)
 config/                 reference YAML for the writer and drainer defaults (not loaded by the library)
 examples/               kafka / http / handler / lifecycle
@@ -118,7 +118,7 @@ flowchart LR
 | `outbox/publish` | `Publisher` contract plus `Permanent` | message | none |
 | `outbox/write` | Write side: `Migrate` / `Insert` / `Requeue` | store, message, log | gorm |
 | `outbox/drain` | Delivery side: claim, publish, write back | store, publish, message, log | gorm |
-| `outbox/contrib/otelprop` | Injects traceparent into headers | message | otel/trace |
+| `outbox/contrib/otelprop` | Injects traceparent and tracestate into headers | message | otel/trace |
 | `examples/*publisher` | Downstream adapter examples | message, publish | franz-go, net/http and friends |
 | `examples/workerservice` | Attaches a `Drainer` to a process lifecycle | drain | none |
 | `internal/testdb` | Integration test DSN lookup | none | gorm, mysql driver |

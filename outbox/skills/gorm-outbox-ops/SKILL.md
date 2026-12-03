@@ -16,7 +16,7 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 
 | 列 | 含义 |
 | --- | --- |
-| `id` | 自增主键，单表内递增；消费端可用于去重/重组 |
+| `id` | 自增主键，单表内通常递增；消费端可用于去重/重组 |
 | `route` | 目的地，Drainer 按它领取 |
 | `payload` / `headers` | 消息体 / JSON 消息头 |
 | `attempts` | 领取次数，崩溃也计数；驱动退避与死信 |
@@ -24,7 +24,7 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 | `locked_until` | 领取租约到期时间，NULL 表示空闲 |
 | `last_error` | 最近一次失败，按字符截断到 512 |
 | `dead_at` | 死信标记；死信行的 `scheduled_at` 由数据库时钟推到 100 年后 |
-| `created_at` / `updated_at` | 时间戳。`created_at` 是应用时钟（插入时 GORM autotime），`updated_at` 在领取与写回时由数据库 `NOW(3)` 写入；时钟偏移时两列会互相矛盾，都别用来告警 |
+| `created_at` / `updated_at` | 时间戳。插入时两者都由 GORM autotime 用应用时钟写入；之后领取与写回用数据库 `NOW(3)` 覆盖 `updated_at`，时钟偏移时两列会互相矛盾，都别用来告警 |
 
 索引：`idx_outbox_claim(route, dead_at, scheduled_at)`；时间列都是 `datetime(3)`。旧表需要手工重建 Claim 索引并删除旧 `idx_outbox_dead`；`Migrate` 会补建缺失索引，但不修改已有索引定义。它也会按 Model 校正已有列的类型与长度，大表上可能触发 `ALTER TABLE`。
 表名必须匹配 `^[a-z][a-z0-9_]{0,63}$` 并以 `_outbox` 结尾。
@@ -38,7 +38,8 @@ description: 运维 gorm-outbox 的 MySQL outbox 表：建表/迁移与启动检
 - 多实例同时 `Migrate` 可能撞 `Duplicate key name` 等 DDL 错误，必须单点。
 - DSN 必须 `parseTime=True`；`loc` 与 MySQL 会话时区一致。首投时间用数据库时钟，但读取
   `scheduled_at` 用 `loc` 解析，不一致会让告警时长和日志时间整体偏移。
-- 迁移到新表/新 route 时，确认 Writer 与 Drainer 的 `Table`、消息与 Drainer 的 `Route` 完全一致；
+- 迁移到新表/新 route 时，确认 Writer 与 Drainer 的 `Table` 相同、消息与 Drainer 的 `Route` 使用同一拼写
+  （route 按列 collation 比较）；
   Writer 构造时会打印 `table`，Drainer 启动时会打印 `table` 和 `route`，对比两边即可。
 
 ## 健康巡检
@@ -159,9 +160,9 @@ UPDATE orders_outbox
 | 某 route 有积压，其他正常 | 该 route 的 Drainer 或下游故障 | 按 route 查 `last_error`，单独处理 |
 | 所有 `scheduled_at` 都在未来 | 连续失败进入退避 | `SELECT last_error, COUNT(*) ... WHERE dead_at IS NULL GROUP BY last_error` |
 | 重启后出现死信 | 崩溃循环推高 `attempts` 到 `MaxAttempts` | 先稳定进程；必要时调高 `MaxAttempts`，再重放 |
-| 投递延迟底线约 1s | 纯轮询，`IdleInterval=1s` | 调小 `IdleInterval`（更费 DB）；本版本没有唤醒通道 |
+| 空闲时投递延迟约 1s | 纯轮询，`IdleInterval=1s` | 调小 `IdleInterval`（更费 DB）；本版本没有唤醒通道 |
 | 单批内存过高 | `BatchSize` 乘 `MaxPayload` 决定峰值 | 调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
-| `outbox: 数据库操作失败（本轮放弃，稍后重试）` | 连接池耗尽、锁等待、DDL、权限 | 查 MySQL 错误日志与连接池；该日志按 `StoreLogInterval` 限流，不代表只错了一次 |
+| `outbox: 数据库操作失败` | 连接池耗尽、锁等待、DDL、权限 | 查 MySQL 错误日志与连接池；该日志按 `StoreLogInterval` 限流，且只表示本轮放弃、稍后重试，不代表消息丢失 |
 | 某 route 积压不降且反复报 Claim 扫描错误 | `headers` 坏行让整批 `Claim` 失败，route 永久停摆 | 按 id 隔离该行，见"坏行隔离" |
 | 重复消费 | at-least-once 正常现象 | 消费端按 `Message.ID` 幂等；重点查删除失败/租约过期 |
 
@@ -179,9 +180,10 @@ UPDATE orders_outbox
 
 #### 第一步：定位坏行
 
-`Claim` 把 `headers` 反序列化成 `[]message.Header`，所以"顶层不是数组"或"某个元素不是对象"或
-"元素的 `key`/`value` 不是字符串"都会让整批失败。注意**不能只看 `JSON_TYPE(headers)`**：
-`[1,2]`、`[{"key":1,"value":"v"}]` 的顶层类型也是 `ARRAY`，一样会卡住 `Claim`。
+`Claim` 把 `headers` 反序列化成 `[]message.Header`，所以顶层既不是数组也不是 JSON `null`、
+某个元素不是对象，或元素的 `key`/`value` 存在且既不是字符串也不是 `null` 时，整批会失败。
+注意**不能只看 `JSON_TYPE(headers)`**：`[1,2]`、`[{"key":1,"value":"v"}]` 的顶层类型也是
+`ARRAY`，一样会卡住 `Claim`；而 `[{}]`、`[{"key":null,"value":"v"}]` 是合法输入。
 
 ```sql
 SELECT t.id
@@ -209,9 +211,9 @@ SELECT t.id
 - **这条 SQL 只检查小写 `$.key` / `$.value`**。Go 的 `encoding/json` 字段匹配不区分大小写：
   `[{"Key":1,"value":"v"}]`、`[{"KEY":1,"value":"v"}]`、`[{"key":"a","Value":1}]` 都会让 `Claim`
   失败，但上面的 SQL 不会命中。它是小写形态的近似巡检，不是无遗漏；大小写变体需要按
-  `JSON_KEYS` + `LOWER` 扩展，或用 Go 脚本逐行 `json.Unmarshal` 对照。已核对的小写形态包括
-  `[{}]`、`[{"key":null,..}]`、`[1,2]`、`"s"`、`5`、`null`、`[[1]]`、`[false]` 等，命中集合与
-  `Claim` 一致。
+  `JSON_KEYS` + `LOWER` 扩展，或用 Go 脚本逐行 `json.Unmarshal` 对照。已核对的小写形态中，
+  `[{}]`、`[{"key":null,..}]`、`null` 合法；`[1,2]`、`"s"`、`5`、`[[1]]`、`[false]` 会命中。
+  命中集合与 `Claim` 失败集合一致。
 
 #### 第二步：按 id 隔离
 
@@ -248,7 +250,7 @@ UPDATE orders_outbox
 | `outbox: 投递器启动` | Info | 含 `table`、`route`、`workers`、`batch`、`idle_interval` |
 | `outbox: 消息投递失败` | Warn | 逐条失败，按 `PublishLogInterval` 采样；高频，需聚合 |
 | `outbox: 消息进入死信` | Error | 写库成功后才出现；必须处理 |
-| `outbox: 数据库操作失败（本轮放弃，稍后重试）` | Error | 按 `StoreLogInterval` 限流 |
+| `outbox: 数据库操作失败` | Error | 按 `StoreLogInterval` 限流；只表示本轮放弃、稍后重试 |
 
 日志限流意味着"只看到一条"不等于"只发生一次"；结合 SQL 指标判断。
 
@@ -257,7 +259,7 @@ UPDATE orders_outbox
 - 成功即删，表大小只反映当前积压与死信；不需要按时间分区来清理历史。
 - 死信会永久保留并计入总行数，定期按保留策略归档；不要让它们无限增长。
 - `pending`（总未投递）包含未来退避行，不能当积压；巡检只用 `scheduled_at <= NOW(3)`。
-- 延迟底线由 `IdleInterval` 决定；只有轮询，没有唤醒通道兜底。
+- 空闲时延迟由 `IdleInterval` 决定，满批全成功会立即继续；只有轮询，没有唤醒通道兜底。
 - 吞吐不足：先确认 Publisher/下游能力，再提高 `Workers`、`BatchSize`；盲目加 worker 只会放大下游压力。
 - 大量重复：检查 `PublishTimeout` 是否过短、`Lease` 是否有余量（校验要求 `Lease > PublishTimeout + WritebackTimeout`），
   以及 Publisher 是否把成功误报为失败。

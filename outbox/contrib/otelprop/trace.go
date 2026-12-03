@@ -70,7 +70,8 @@ func ContextWithHeaders(ctx context.Context, headers []message.Header) context.C
 	return trace.ContextWithSpanContext(ctx, sc)
 }
 
-// Each 用一条消息的 headers 派生 ctx，可直接在 Publisher 内部使用。msg 为 nil 时返回原 ctx。
+// Each 用一条消息的 headers 派生 ctx，可直接在 Publisher 内部使用。
+// ctx 为 nil 时使用 context.Background；msg 为 nil 时返回该 ctx。
 func Each(ctx context.Context, msg *message.Message) context.Context {
 	if msg == nil {
 		if ctx == nil {

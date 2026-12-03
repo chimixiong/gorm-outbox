@@ -7,7 +7,7 @@ may change the API. Every release is tagged from `main` after CI is green.
 
 1. Sync the docs: `README.md` and `README.zh-CN.md`, `CHANGELOG.md` and `CHANGELOG_zh-CN.md`, and the
    affected files under `outbox/skills/`. Public API or behavior changes need a migration note in the
-   changelog; move the `Unreleased` entries under the new version heading.
+   changelog; add the new version heading and move any pending entries under it.
 2. Run the full local gate with a reachable MySQL:
 
    ```bash

@@ -1,6 +1,5 @@
 # Writer 默认配置：字段与 write.Config 一一对应，值就是 Config.Validate 补齐后的默认值。
 # 本库不读配置文件，这里只作参考：照着填进 write.Config 即可。
-# time.Duration 字段写成 time.ParseDuration 接受的形式（10s）。
 
 # 单条 Payload 的字节上限，默认 65535 字节（MySQL BLOB 上限），不能超过 65535。
 MaxPayload: 65535

@@ -35,7 +35,7 @@ func TestBackoffDeterministic(t *testing.T) {
 	}
 }
 
-// TestBackoffJitterRange 验证 equal jitter 落在 d/2 到 d 区间。
+// TestBackoffJitterRange 验证 equal jitter 落在 [d/2, d) 区间。
 func TestBackoffJitterRange(t *testing.T) {
 	base := 8 * time.Second
 	for i := 0; i < 100; i++ {

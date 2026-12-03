@@ -30,11 +30,11 @@ func Open(tb testing.TB) *gorm.DB {
 			Logger: logger.Default.LogMode(logger.Silent),
 		})
 	})
-	if db == nil {
-		tb.Skip("OUTBOX_TEST_DSN 未设置，跳过集成测试")
-	}
 	if err != nil {
 		tb.Fatalf("打开测试数据库失败: %v", err)
+	}
+	if db == nil {
+		tb.Skip("OUTBOX_TEST_DSN 未设置，跳过集成测试")
 	}
 	return db
 }

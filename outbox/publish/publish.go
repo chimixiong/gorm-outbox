@@ -1,12 +1,11 @@
 // Package publish 定义把消息交给最终下游的契约，以及永久失败的标记。
 //
 // 适配器（Kafka、HTTP、本地 handler 或任意系统）只需实现 Publisher。
-// 具体实现见 examples/ 与 contrib/。
+// 具体实现见 examples/；trace 头传播见 contrib/otelprop。
 package publish
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/chimixiong/gorm-outbox/outbox/message"
@@ -67,33 +66,4 @@ func publishOne(ctx context.Context, msg *message.Message, fn func(ctx context.C
 		}
 	}()
 	return fn(ctx, msg)
-}
-
-type permanentError struct {
-	err error
-}
-
-func (e *permanentError) Error() string {
-	return "outbox: permanent: " + e.err.Error()
-}
-
-func (e *permanentError) Unwrap() error { return e.err }
-
-// Permanent 标记重试也不会成功的失败：超大小限制、非法记录、鉴权失败、目标不存在。
-//
-// 返回的错误实现 Unwrap()，errors.Is/As 仍能取到原始错误。
-func Permanent(err error) error {
-	if err == nil {
-		return nil
-	}
-	return &permanentError{err: err}
-}
-
-// IsPermanent 判断错误是否被 Permanent 包装。
-func IsPermanent(err error) bool {
-	if err == nil {
-		return false
-	}
-	var pe *permanentError
-	return errors.As(err, &pe)
 }

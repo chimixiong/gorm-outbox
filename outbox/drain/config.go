@@ -23,7 +23,8 @@ type Config struct {
 	// BatchSize 是单轮领取上限。0 表示默认 200；其他值必须在 [1, 1000]。
 	BatchSize int
 
-	// IdleInterval 是无积压时的轮询间隔。0 表示默认 1s；其他值必须大于 0。
+	// IdleInterval 是未领满一批时的轮询间隔（含无积压）。0 表示默认 1s；其他值必须大于 0。
+	// 满批且全部投递成功时不会等待，立即进入下一轮。
 	IdleInterval time.Duration
 
 	// ErrorInterval 是领取失败后的退避间隔。0 表示默认 1s；其他值必须大于 0。
@@ -44,12 +45,13 @@ type Config struct {
 	// 写回使用脱离 Run 取消的 ctx，停机时也会尝试把在途结果落库。
 	WritebackTimeout time.Duration
 
-	// MaxAttempts 是 Claim 总次数的上限（含首次投递），达到后进死信。
+	// MaxAttempts 是 Claim 总次数的上限（含首次投递）；达到上限的那次投递仍失败才进死信。
 	// MaxAttempts=30 表示最多 30 次投递、29 次重试，不是 30 次重试。
 	// 0 表示默认 30；其他值必须在 [1, 1000]。
 	MaxAttempts int32
 
-	// BackoffBase 是指数退避的起点。0 表示默认 1s；其他值必须大于 0。
+	// BackoffBase 是指数退避的起点。0 表示默认 1s；其他值必须至少 1ms，
+	// 因为 scheduled_at 是 datetime(3)，更短的退避会与当前毫秒重合。
 	BackoffBase time.Duration
 
 	// BackoffMax 是指数退避的封顶。0 表示默认 30s；其他值必须大于等于 BackoffBase。
@@ -155,8 +157,8 @@ func (c *Config) Validate() error {
 	if c.MaxAttempts > 1000 {
 		return fmt.Errorf("outbox: Config.MaxAttempts 必须在 [1, 1000]，实际 %d", c.MaxAttempts)
 	}
-	if c.BackoffBase <= 0 {
-		return errors.New("outbox: Config.BackoffBase 必须 > 0")
+	if c.BackoffBase < time.Millisecond {
+		return fmt.Errorf("outbox: Config.BackoffBase 不能小于 1ms（scheduled_at 是 datetime(3)），实际 %s", c.BackoffBase)
 	}
 	if c.BackoffMax < c.BackoffBase {
 		return errors.New("outbox: Config.BackoffMax 必须 >= BackoffBase")
@@ -166,7 +168,7 @@ func (c *Config) Validate() error {
 
 // planOpts 是 planSettle 需要的全部输入。
 type planOpts struct {
-	// MaxAttempts 是进入死信前允许的最大 attempts。
+	// MaxAttempts 是可重试失败进入死信前允许的最大 attempts。
 	MaxAttempts int32
 	// Base、Max 是退避起点与封顶。
 	Base, Max time.Duration

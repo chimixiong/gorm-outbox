@@ -16,8 +16,9 @@ without a message" nor "message without a business row" can happen.
   a lease, so instances collaborate with no coordination
 - No middleware dependency: the core packages need only GORM and the standard library; Kafka and HTTP
   are optional adapter examples
-- Pure polling: a Drainer polls every `IdleInterval` and claims what is due; there is no push,
-  webhook or broker wakeup to run or to lose
+- Pure polling: a Drainer polls on `IdleInterval` (and immediately starts the next cycle after a
+  fully delivered full batch) and claims what is due; there is no push, webhook or broker wakeup to
+  run or to lose
 
 ## Installation
 
@@ -40,9 +41,9 @@ go get github.com/chimixiong/gorm-outbox
 | Delivery | **At-least-once**. Duplicates are expected input, so consumers must be idempotent |
 | Ordering | **No ordering at all**, not even with a single instance or `Workers=1` |
 | Deduplication | Not done by the library. `Message.ID` is provided (single-table AUTO_INCREMENT: usually increasing, but not guaranteed across primary failover or manual fixes) |
-| Wakeups | None. The Drainer polls on `IdleInterval`; latency has a floor of one interval |
+| Wakeups | None. The Drainer polls on `IdleInterval`; idle latency is bounded by one interval, and a fully delivered full batch continues immediately |
 | Success | The row is deleted immediately, so table size tracks the current backlog only |
-| Failure | Exponential backoff with equal jitter. `Permanent(err)` goes straight to dead letters, as does reaching `MaxAttempts` total claims (first delivery included) |
+| Failure | Exponential backoff with equal jitter. `Permanent(err)` goes straight to dead letters, as does a retryable failure on the claim that reaches `MaxAttempts` total claims (first delivery included) |
 | Dead letters | Kept via `dead_at`, replayed manually with `Writer.Requeue` |
 | Not guaranteed | Exactly-once, delivery history, exact `ScheduledAt`, payload agreement with business tables |
 
@@ -128,7 +129,7 @@ func main() {
 	}
 
 	// 3. Deliver: same shape here, the Drainer binds its own SQL layer from the config.
-	// It polls on IdleInterval (1s by default); lower it if you need tighter latency.
+	// It polls on IdleInterval (1s by default) when idle; lower it if you need tighter latency.
 	d, err := drain.NewDrainer(&drain.Config{Table: "orders_outbox", Route: "order.created"}, db,
 		publish.PublishFunc(func(ctx context.Context, msgs []*message.Message) []error {
 			errs := make([]error, len(msgs))
@@ -175,7 +176,7 @@ _ = d.Close(closeCtx)
 
 Runnable examples:
 
-- [`examples/httppublisher`](examples/httppublisher): HTTP endpoint adapter (4xx classified as permanent)
+- [`examples/httppublisher`](examples/httppublisher): HTTP endpoint adapter (4xx is permanent except 408/425/429)
 - [`examples/handlerpublisher`](examples/handlerpublisher): in-process handler dispatch
 - [`examples/kafkapublisher`](examples/kafkapublisher): franz-go adapter (per-message attribution, ID propagation)
 - [`examples/workerservice`](examples/workerservice): attaching a Drainer to a process lifecycle in about 25 lines
@@ -194,7 +195,7 @@ One `<name>_outbox` table per business flow, always with the same columns and in
 | `locked_until` | Claim lease; expires on its own after a crash |
 | `last_error` | Most recent failure, truncated to 512 characters |
 | `dead_at` | Dead letter marker; dead rows get `scheduled_at` pushed 100 years ahead via the database clock |
-| `created_at` / `updated_at` | Row timestamps. `created_at` comes from the application clock (GORM autotime at insert); `updated_at` is written by the database clock (`NOW(3)`) on every claim and writeback, so the two columns can disagree when clocks drift. Neither is used for delivery decisions, and neither should drive alerting |
+| `created_at` / `updated_at` | Row timestamps. Both come from the application clock on insert (GORM autotime); every claim and writeback then overwrites `updated_at` with the database clock (`NOW(3)`), so the two columns can disagree when clocks drift. Neither is used for delivery decisions, and neither should drive alerting |
 
 The index is `idx_outbox_claim(route, dead_at, scheduled_at)`; time columns use `datetime(3)`.
 `Migrate` creates the index on new tables and adds it when it is missing on an existing table; GORM
@@ -216,7 +217,7 @@ spelling per flow.
 | Purpose | Symbols |
 | --- | --- |
 | Schema | `Writer.Migrate(ctx, db)` |
-| Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader`, `Insert` |
+| Write | `write.NewWriter`, `message.NewMessage` with `WithRoute/WithHeader/WithHeaders`, `Insert` |
 | Deliver | `drain.NewDrainer`, `Run`/`Close` |
 | Operate | `Writer.Requeue` to replay dead letters |
 | Adapt | `publish.Publisher`, `PublishFunc`, `PublishEach`, `Permanent`/`IsPermanent` |
@@ -241,14 +242,14 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 | `PublishLogInterval` (`drain.Config`) | 10s | Sampling window for per-message publish failure logs; every failure attempts a log, the window gates them |
 | `Workers` | 2 | Concurrent cycles, 1 to 100 |
 | `BatchSize` | 200 | Rows claimed per cycle, 1 to 1000 |
-| `IdleInterval` | 1s | Poll interval when there is no backlog; the only delivery trigger |
+| `IdleInterval` | 1s | Poll interval when a cycle claims fewer than `BatchSize` rows (including no backlog); a fully delivered full batch continues immediately |
 | `ErrorInterval` | 1s | Backoff after a failed claim |
 | `MinRetryInterval` | 25ms | Minimum gap when a full batch had failures |
 | `Lease` | 60s | Must be greater than `PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | Per-batch context deadline (best effort), must be greater than 0 |
 | `WritebackTimeout` | 10s | Per-batch writeback budget; detached from `Run` cancellation, must be greater than 0 |
-| `MaxAttempts` | 30 | Total claims including the first delivery; reaching it moves the message to dead letters. Must be in `[1, 1000]` |
-| `BackoffBase` / `BackoffMax` | 1s / 30s | Equal jitter lands in `[d/2, d)` |
+| `MaxAttempts` | 30 | Total claims including the first delivery; a failed delivery at that count moves the message to dead letters. Must be in `[1, 1000]` |
+| `BackoffBase` / `BackoffMax` | 1s / 30s | Equal jitter lands in `[d/2, d)`. `BackoffBase` must be at least 1ms, the `datetime(3)` resolution |
 
 
 ## Misuse checklist
@@ -337,9 +338,10 @@ timestamps. Delivery details are in [`deploy/README.md`](deploy/README.md).
 
 ## FAQ
 
-**Why is latency never zero?** Polling sets the floor, and `IdleInterval` defaults to 1s. This
-version has no wakeup path: lower `IdleInterval` if you need tighter latency, at the cost of more
-empty claims.
+**Why isn't latency zero?** When a worker is idle it waits `IdleInterval` (1s by default) before
+its next claim, so a message that arrives after the last empty claim waits up to one interval. A full
+batch that is fully delivered goes straight into the next cycle. There is no wakeup path: lower
+`IdleInterval` for tighter idle latency, at the cost of more empty claims.
 
 **Why do I see duplicates?** That is at-least-once at work: a successful publish with a failed delete,
 an expired lease, or a crash right after publishing all cause a re-delivery. Make the consumer

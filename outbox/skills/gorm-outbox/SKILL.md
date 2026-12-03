@@ -35,9 +35,9 @@ description: 在 Go/GORM/MySQL 服务里接入 gorm-outbox（github.com/chimixio
 | 投递 | at-least-once。重复是正常输入，消费端必须按 `Message.ID` 幂等 |
 | 顺序 | 完全无序，单实例、`Workers=1` 也一样 |
 | 去重 | 库不做；`Message.ID` 单表自增，通常递增，跨主切换或手工修复后不保证严格单调，可用于去重/重组 |
-| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询，最低延迟就是一个轮询间隔 |
+| 唤醒 | 无。Drainer 按 `IdleInterval` 轮询；空闲时新消息最多等一个间隔，满批且全部成功会立即进入下一轮 |
 | 成功 | 立即删行，表大小只反映当前积压 |
-| 失败 | 指数退避 + equal jitter；`publish.Permanent(err)` 或达到 `MaxAttempts` 进死信 |
+| 失败 | 指数退避 + equal jitter；`publish.Permanent(err)` 立即死信，可重试错误达到 `MaxAttempts` 且本次仍失败才死信 |
 | 死信 | 保留 `dead_at` 行，人工用 `Writer.Requeue` 重放 |
 | 不保证 | exactly-once、投递历史、精确 `ScheduledAt`、与业务表的 payload 一致性 |
 | 不提供 | 延迟投递（写侧不能指定 `ScheduledAt`）、`Insert` 返回生成的 ID |
@@ -108,7 +108,7 @@ func main() {
 
 	d, err := drain.NewDrainer(&drain.Config{
 		Table: "orders_outbox",
-		Route: "order.created", // 必须与 Message.Route 完全一致
+		Route: "order.created", // 与 Message.Route 使用同一拼写
 	}, db, pub)
 	if err != nil {
 		log.Fatal(err)
@@ -142,13 +142,13 @@ func main() {
 | --- | --- |
 | `Insert(ctx, tx, ...)` 必须在业务事务内，传 `db.Transaction` 回调里的 `tx` | 库不检查句柄是否为事务；绕过事务则回滚后留下幽灵消息 |
 | Writer 与 Drainer 的 `Table` 必须相同 | 写 A 表、投 B 表，消息永远不投递，且没有报错 |
-| `Message.Route` 必须等于 Drainer 的 `Config.Route` | 该 route 永远不被领取；一个 Drainer 只认一个 route |
+| `Message.Route` 必须与 Drainer 的 `Config.Route` 匹配（按列 collation 比较） | 不匹配则该 route 不被领取；一个 Drainer 只认一个 route |
 | `Publisher.Publish` 返回与 `msgs` 等长、下标一一对应的错误切片 | 归因错位：成功的消息被重试，失败的消息被删除 |
 | 不可重试的错误用 `publish.Permanent(err)` 包装 | 无意义重试到 `MaxAttempts`，延迟死信告警 |
 | 消费端按 `Message.ID` 幂等 | 重复消费造成业务副作用 |
 | `Migrate` 只由单点执行 | 并发 `AutoMigrate` 可能撞重复索引等 DDL 错误；它还会校正已有列，需评估大表 `ALTER TABLE` |
 | `Lease > PublishTimeout + WritebackTimeout` | 配置校验强制；写回余量不足会放大重复投递 |
-| 延迟要求高于 `IdleInterval` | 只有轮询，没有推送；调小 `IdleInterval` 换更频繁的空 Claim |
+| 延迟要求高于 `IdleInterval` | 只有轮询，没有推送；调小 `IdleInterval` 换更频繁的空 Claim（满批全成功会立即继续，不受此限） |
 | 不要直接读写 outbox 表来"修状态" | 绕过栅栏和租约；运维操作见 `gorm-outbox-ops` skill |
 
 字段上限：`Route` 不超过 128 字符；`Payload` 非空且不超过 `MaxPayload`（默认 65535 字节）；`Headers` 序列化后不超过 8 KiB；
@@ -168,7 +168,7 @@ func main() {
 ## 交付前自检
 
 1. 业务写入和 `Insert` 是否在同一个 `db.Transaction` 回调里，且用的是回调的 `tx`。
-2. Writer 与 Drainer 的 `Table`、消息与 Drainer 的 `Route` 是否逐字一致。
+2. Writer 与 Drainer 的 `Table` 是否相同、消息与 Drainer 的 `Route` 是否使用同一拼写。
 3. Publisher 是否返回等长切片、逐条归因、`Permanent` 分类正确、透传 `Message.ID`。
 4. 消费端是否对 `Message.ID` 幂等，代码/文档是否明确无序与可能重复。
 5. `Migrate` 是否只放在迁移 job/单实例路径。

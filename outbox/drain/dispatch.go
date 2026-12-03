@@ -157,8 +157,8 @@ func (d *Drainer) dispatchOnce(ctx context.Context, workerID int) (claimed, sent
 	errs := d.publish(ctx, msgs)
 	// 写回是收尾工作：使用脱离 Run 取消的独立预算，避免停机时在途结果全部写回失败。
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), d.cfg.WritebackTimeout)
+	defer wcancel()
 	d.applyPlan(wctx, planSettle(msgs, errs, d.cfg.planOpts()), workerID)
-	wcancel()
 
 	for _, err := range errs {
 		if err == nil {

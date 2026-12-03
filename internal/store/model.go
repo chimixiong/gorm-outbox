@@ -26,7 +26,8 @@ func init() {
 // TableName 返回 "outbox" 是故意的绊线：漏了 .Table() 会立刻报 table outbox doesn't exist，
 // 而不是悄悄写到一张没人投递的表里。
 type Model struct {
-	// ID 是自增主键，消费端可用于去重或重组顺序。
+	// ID 是自增主键，单表内通常递增，但跨主切换或手工修复后不保证严格单调；
+	// 消费端可用于去重或重组顺序。
 	ID int64 `gorm:"not null;primarykey;autoIncrement;comment:消息 ID"`
 	// Route 是目的地，Drainer 按它领取。
 	Route string `gorm:"not null;size:128;index:idx_outbox_claim,priority:1;comment:目的地"`

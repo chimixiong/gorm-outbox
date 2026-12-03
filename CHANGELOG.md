@@ -4,6 +4,23 @@ English | [简体中文](CHANGELOG_zh-CN.md)
 
 Versions follow SemVer. During 0.x, minor releases may change the API; check this file before upgrading.
 
+## v0.3.0
+
+Tightens `BackoffBase` validation and corrects the documentation. No public API change.
+
+### Changed
+
+- `Config.BackoffBase` must be at least 1ms: `scheduled_at` is a `datetime(3)` column, so a shorter
+  backoff rounds to the current millisecond and retries immediately. Migration: raise any
+  sub-millisecond value; such values already behaved as an immediate retry.
+
+### Docs
+
+- Clarified `IdleInterval` (idle polling plus immediate continuation after a fully delivered full
+  batch), `MaxAttempts` (a retryable failure reaches a dead letter only when that final claim still
+  fails; `Permanent` still goes straight there), the clock sources of `created_at`/`updated_at`, and
+  which `headers` JSON shapes make `Claim` fail.
+
 ## v0.2.0
 
 Compatibility release for 0.x users: one public API removal, `tracestate` propagation, and corrected

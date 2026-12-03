@@ -46,7 +46,7 @@ outbox/                 核心包（只依赖 GORM 与标准库）
   write/                Config / Writer（事务内写入）
   publish/              Publisher / Permanent
   log/                  Logger / SetLogger
-  contrib/otelprop/     traceparent 传播（otel）
+  contrib/otelprop/     traceparent 与 tracestate 传播（otel）
   skills/               给 AI 编程助手的 skill（公开 API 变化时同步）
 config/                 Writer / Drainer 默认值的参考 YAML（库不读取）
 examples/               Kafka / HTTP / handler / 生命周期
@@ -113,7 +113,7 @@ flowchart LR
 | `outbox/publish` | `Publisher` 契约与 `Permanent` | message | 无 |
 | `outbox/write` | 写侧：`Migrate` / `Insert` / `Requeue` | store, message, log | gorm |
 | `outbox/drain` | 投递侧：领取、投递、写回 | store, publish, message, log | gorm |
-| `outbox/contrib/otelprop` | 把 traceparent 注入消息头 | message | otel/trace |
+| `outbox/contrib/otelprop` | 把 traceparent 与 tracestate 注入消息头 | message | otel/trace |
 | `examples/*publisher` | 下游适配器示例 | message, publish | franz-go、net/http 等 |
 | `examples/workerservice` | 把 `Drainer` 接到进程生命周期 | drain | 无 |
 | `internal/testdb` | 集成测试 DSN 读取 | 无 | gorm、mysql driver |

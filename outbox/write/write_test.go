@@ -65,7 +65,7 @@ func newTestWriter(table string) (*Writer, error) {
 	return NewWriter(&Config{Table: table})
 }
 
-// TestNewWriter 验证默认字段、默认 logger/limiter 和非法表名拒绝。
+// TestNewWriter 验证默认字段、默认 logger 和非法表名拒绝。
 func TestNewWriter(t *testing.T) {
 	w, err := newTestWriter("orders_outbox")
 	if err != nil {

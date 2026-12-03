@@ -330,7 +330,7 @@ func TestDrainerAllSuccess(t *testing.T) {
 	}
 }
 
-// TestDrainerWritebackDetachedFromCancel 验证 Run 被取消后，在途批次的写回仍使用独立预算。
+// TestDrainerWritebackDetachedFromCancel 验证 ctx 被取消后，在途批次的写回仍使用独立预算。
 func TestDrainerWritebackDetachedFromCancel(t *testing.T) {
 	store := &fakeStore{msgs: []*message.Message{{ID: 1, Route: "r", Attempts: 1, Payload: []byte("x")}}}
 	d, err := newDrainer(drainerCfg("orders_outbox"), nil, store, publish.PublishFunc(func(context.Context, []*message.Message) []error {
@@ -386,7 +386,7 @@ func TestDrainerPartialFailure(t *testing.T) {
 	}
 }
 
-// TestDrainerPermanentAndMaxAttempts 是集成测试：真实 MySQL 上验证永久失败和达到重试上限都进入死信。
+// TestDrainerPermanentAndMaxAttempts 是集成测试：真实 MySQL 上验证永久失败和达到 Claim 上限都进入死信。
 func TestDrainerPermanentAndMaxAttempts(t *testing.T) {
 	db, table := setupTable(t)
 	ids := insertMessages(t, db, table,

@@ -118,6 +118,9 @@ func newDrainer(cfg *Config, db *gorm.DB, st storeAPI, publisher publish.Publish
 //
 // Run 只能调用一次；返回后请调用 Close。
 func (d *Drainer) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	d.mu.Lock()
 	if d.started {
 		d.mu.Unlock()
@@ -128,10 +131,8 @@ func (d *Drainer) Run(ctx context.Context) error {
 		return context.Canceled
 	}
 	d.started = true
-	runCtx, cancel := context.WithCancel(ctx)
 	d.cancel = cancel
 	d.mu.Unlock()
-	defer cancel()
 
 	d.logger.Info("outbox: 投递器启动",
 		"table", d.cfg.Table, "route", d.cfg.Route, "workers", d.cfg.Workers,
@@ -157,7 +158,7 @@ func (d *Drainer) Run(ctx context.Context) error {
 // Close 可以先于 Run 调用：此后 Run 会直接返回 context.Canceled，不再启动任何 goroutine。
 // 这消除了“go Run 后立刻 Close，Close 返回 nil 但 Run 仍在跑”的时序竞态。
 //
-// 返回时如果 ctx 已经结束，返回 ctx.Err()，即使 worker 恰好同时完成；
+// Run 已启动时，如果返回时 ctx 已经结束，返回 ctx.Err()，即使 worker 恰好同时完成；
 // 否则返回 nil。这样调用方的停机超时总能被观察，不受 select 随机选择影响。
 //
 // 不做停机前强制排空：未写回结果的行仍持有租约，过期后会被下一个进程领走。
@@ -236,7 +237,7 @@ func (d *Drainer) loop(ctx context.Context, id int) {
 }
 
 // sleep 睡 dur，ctx 取消时立即返回 false。
-// 纯轮询模式下间隔由 IdleInterval / ErrorInterval 控制。
+// 调用方分别传入 IdleInterval、ErrorInterval 或 MinRetryInterval。
 func (d *Drainer) sleep(ctx context.Context, dur time.Duration) bool {
 	timer := time.NewTimer(dur)
 	defer timer.Stop()
@@ -252,7 +253,7 @@ func (d *Drainer) sleep(ctx context.Context, dur time.Duration) bool {
 // logStoreError 按 Config.StoreLogInterval 限流记一条数据库错误日志。
 func (d *Drainer) logStoreError(workerID int, err error) {
 	if d.storeLog.Allow(time.Now()) {
-		d.logger.Error("outbox: 数据库操作失败（本轮放弃，稍后重试）", "table", d.cfg.Table, "worker", workerID, "error", err)
+		d.logger.Error("outbox: 数据库操作失败", "table", d.cfg.Table, "worker", workerID, "error", err)
 	}
 }
 

@@ -20,17 +20,17 @@ d, err := drain.NewDrainer(&drain.Config{
 | 字段 | 默认 | 约束/说明 |
 | --- | --- | --- |
 | `Table` | 无 | 必填，`^[a-z][a-z0-9_]{0,63}$` 且以 `_outbox` 结尾 |
-| `Route` | 无 | 必填，不超过 128 字符；与消息逐字相等 |
+| `Route` | 无 | 必填，不超过 128 字符；与消息使用同一拼写（按列 collation 比较） |
 | `Workers` | 2 | `[1, 100]`，并发轮次数 |
 | `BatchSize` | 200 | `[1, 1000]`，单轮领取上限 |
-| `IdleInterval` | 1s | `> 0`，无积压时的轮询间隔 |
+| `IdleInterval` | 1s | `> 0`，未领满一批时的轮询间隔（含无积压）；满批全成功会立即进入下一轮 |
 | `ErrorInterval` | 1s | `> 0`，领取失败后的退避 |
 | `MinRetryInterval` | 25ms | `> 0`，满批但有失败时的最小间隔 |
 | `Lease` | 60s | 必须 `> PublishTimeout + WritebackTimeout` |
 | `PublishTimeout` | 30s | `> 0`，单批投递 ctx 截止（整批预算） |
 | `WritebackTimeout` | 10s | `> 0`，单批写回预算；脱离 Run 取消 |
-| `MaxAttempts` | 30 | `[1, 1000]`，Claim 总次数上限（含首次投递），达到后进死信 |
-| `BackoffBase` | 1s | `> 0` |
+| `MaxAttempts` | 30 | `[1, 1000]`，Claim 总次数上限（含首次投递），达到上限的那次投递仍失败才进死信 |
+| `BackoffBase` | 1s | `>= 1ms`（`scheduled_at` 是 `datetime(3)`） |
 | `BackoffMax` | 30s | `>= BackoffBase` |
 | `StoreLogInterval` | 10s | 0 表示默认 10s、负数报错；数据库错误日志限流窗口 |
 | `PublishLogInterval` | 10s | 0 表示默认 10s、负数报错；每条投递失败都尝试记日志，按窗口采样 |
@@ -96,7 +96,7 @@ for _, route := range routes {
 | --- | --- |
 | `nil` | 立即删除该行（按批删） |
 | 可重试错误 | `RetryLater`：清租约，`scheduled_at = NOW(3) + delay`，写 `last_error` |
-| `publish.Permanent(err)` 或 `attempts >= MaxAttempts` | `DeadLetter`：写 `dead_at`，`scheduled_at` 由数据库时钟推到 100 年后 |
+| 可重试错误且 `attempts >= MaxAttempts`，或 `publish.Permanent(err)` | `DeadLetter`：写 `dead_at`，`scheduled_at` 由数据库时钟推到 100 年后 |
 
 - 退避是指数 + equal jitter：`base, 2*base, 4*base ...` 封顶 `BackoffMax`，实际等待落在 `[d/2, d)`。
 - 写回带 `attempts` 栅栏：租约被别的实例抢走后，旧写回自然 0 行生效。
@@ -129,7 +129,8 @@ Drainer 不信任 Publisher 的返回值：
 
 - 只有轮询：每个 worker 跑一轮后按本轮结果选 `IdleInterval` / `ErrorInterval` / `MinRetryInterval`
   再睡一轮，没有订阅、推送或 broker 唤醒。
-- `IdleInterval` 是无积压时的唯一触发源，也是延迟下限；调小它换更低延迟，代价是更频繁的空 Claim。
+- `IdleInterval` 决定空闲时下一次 Claim 的等待上限；满批且全部成功会立即进入下一轮。调小它换更低
+  空闲延迟，代价是更频繁的空 Claim。
 - 不要用查表或自行补投来替代 Drainer：成功即删、写回有窗口，表里的行状态不能直接推断投递结果。
 
 ## 日志
@@ -142,7 +143,7 @@ Drainer 不信任 Publisher 的返回值：
 
 | 现象 | 调整 |
 | --- | --- |
-| 延迟底线是 `IdleInterval` | 调小 `IdleInterval`（更费 DB）；本版本没有唤醒通道 |
+| 空闲时延迟约 `IdleInterval` | 调小 `IdleInterval`（更费 DB）；本版本没有唤醒通道 |
 | 吞吐不足且 Publisher 能并发 | 提高 `Workers` / `BatchSize`，先确认下游能承受 |
 | 单批内存过高 | `BatchSize` 乘 `MaxPayload` 决定峰值；调小 `BatchSize`/`MaxPayload`，大对象放对象存储 |
 | 下游偶发超时导致大量重复 | 提高 `PublishTimeout` 时同步提高 `Lease`；降低批次大小 |

@@ -30,6 +30,10 @@ fmt-check:
 		exit 1; \
 	fi
 
+# 运行 go vet；lint 目标中的 golangci-lint 也会执行 govet。
+vet:
+	$(GO) vet ./...
+
 # 按 .golangci.yml 运行 golangci-lint。
 lint:
 	$(GOLANGCI_LINT) run ./...

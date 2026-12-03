@@ -71,7 +71,7 @@ if err != nil {
 
 ```go
 type Message struct {
-	ID       int64    // 数据库生成；消费端去重/重组用
+	ID       int64    // 数据库生成，单表通常递增；消费端去重/重组用
 	Route    string   // 必填，Drainer 按它领取
 	Payload  []byte   // 必填
 	Headers  []Header // 可选
@@ -104,8 +104,9 @@ HTTP URL 或本地 handler 的键，具体含义由你的 Publisher 决定。
 
 ## 投递触发（无唤醒）
 
-本版本没有写侧唤醒：Writer 只负责把行写进表，投递完全靠 Drainer 的 `IdleInterval` 轮询。
-延迟要求更高时调小 `IdleInterval`（代价是更多空 Claim），不要通过其他途径推送 outbox 行。
+本版本没有写侧唤醒：Writer 只负责把行写进表，投递靠 Drainer 轮询：空闲时按 `IdleInterval`，
+满批且全部成功会立即进入下一轮。延迟要求更高时调小 `IdleInterval`（代价是更多空 Claim），
+不要通过其他途径推送 outbox 行。
 
 ## Requeue（死信重放）
 

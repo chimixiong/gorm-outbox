@@ -4,6 +4,21 @@
 
 版本号遵循 SemVer。0.x 阶段小版本之间可能有 API 调整，升级前请对照本文件。
 
+## v0.3.0
+
+收紧 `BackoffBase` 校验并修正文档，无公开 API 变更。
+
+### 变更
+
+- `Config.BackoffBase` 不能小于 1ms：`scheduled_at` 是 `datetime(3)` 列，更短的退避会与当前毫秒
+  重合，等效于立即重试。迁移方式：把亚毫秒值调大；这类值原本就表现为立即重试。
+
+### 文档
+
+- 澄清 `IdleInterval`（空闲轮询，满批且全部成功立即继续下一轮）、`MaxAttempts`（可重试失败在最后一次
+  Claim 仍失败时才进死信；`Permanent` 仍直接进死信）、`created_at`/`updated_at` 的时钟来源，以及
+  哪些 `headers` JSON 形态会让 `Claim` 失败。
+
 ## v0.2.0
 
 面向 0.x 用户的兼容性调整版本：移除一个公开 API、传播 `tracestate`，并修正文档口径。迁移方式见移除条目。
@@ -15,6 +30,8 @@
 
 ### 变更
 
+- `Config.BackoffBase` 不能小于 1ms：`scheduled_at` 是 `datetime(3)` 列，更短的退避会与当前毫秒
+  重合，等效于立即重试。
 - CI 覆盖 MySQL 8.0 与 8.4，并新增 `golangci-lint` 与 `govulncheck` 检查。
 
 ### 修复
