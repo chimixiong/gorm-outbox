@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG_zh-CN.md)
 
 Versions follow SemVer. During 0.x, minor releases may change the API; check this file before upgrading.
 
+## v0.3.1
+
+### Fixed
+
+- The `examples/httppublisher` reference now drains at most 4 KiB of the response body, matching the
+  publisher documentation: small responses still allow connection reuse, and oversized ones cannot
+  hold the connection open for recycling.
+
 ## v0.3.0
 
 Tightens `BackoffBase` validation and corrects the documentation. No public API change.
