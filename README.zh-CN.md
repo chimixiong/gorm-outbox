@@ -228,7 +228,7 @@ _ = d.Close(closeCtx)
 
 | 误用 | 后果 | 能否拦住 |
 | --- | --- | --- |
-| `Insert(ctx, db, msg)` 传普通 db | 幽灵消息（消息已提交、业务可能回滚） | `nil` 会报错；但"是不是真的处在事务里"不做运行时检查，必须遵守事务契约 |
+| `Insert(ctx, db, msg)` 传普通 db | 直接报错；检查识别不了另一数据库实例的裸事务，传入后仍会写出幽灵消息（消息已提交、业务可能回滚） | `nil` 与普通 db 都会被拒绝；必须传 `db.Transaction` 回调里的 `tx`（支持 PrepareStmt） |
 | `Insert` 传入另一数据库实例的事务 | 没有跨库原子性，消息可能独立提交 | 不能；同库原子性由调用方保证 |
 | 事务提交之后才 `Insert` | 回到双写，写库成功、outbox 失败即丢失 | 不能，只能靠代码评审 |
 | `write.Config.Table` 与 `drain.Config.Table` 不一致 | 写 A 表、Drainer 盯 B 表，永远不投 | 不能，靠对比 Writer/Drainer 启动日志（都会打印 `table`） |

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -458,6 +459,52 @@ func TestDeadLetterAndRequeue(t *testing.T) {
 	}
 }
 
+// TestInsertRequiresTransaction 验证 Insert 只接受进行中的事务句柄。PrepareStmt 句柄在这里
+// 只验证类型判定，真实落库由 TestInsertWithPreparedStmtTransaction 覆盖。
+func TestInsertRequiresTransaction(t *testing.T) {
+	s, err := NewStore(&Config{Table: "t_outbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// db.Begin() 失败时 GORM 把 nil *sql.Tx / Tx 为 nil 的 *PreparedStmtTX 留在 ConnPool 里，
+	// 类型断言能过；这类句柄必须拒绝，否则后续 Create 会 panic。
+	var nilSQLTx *sql.Tx
+	cases := []struct {
+		name string
+		db   *gorm.DB
+		pass bool
+		want error
+	}{
+		{name: "nil tx", db: nil},
+		{name: "无 Statement", db: &gorm.DB{}},
+		{name: "普通 db", db: &gorm.DB{Statement: &gorm.Statement{ConnPool: &sql.DB{}}}},
+		{name: "typed-nil *sql.Tx", db: &gorm.DB{Statement: &gorm.Statement{ConnPool: nilSQLTx}}},
+		{name: "typed-nil *PreparedStmtTX", db: &gorm.DB{Statement: &gorm.Statement{ConnPool: (*gorm.PreparedStmtTX)(nil)}}},
+		{
+			name: "Begin 失败的事务句柄",
+			db:   &gorm.DB{Error: context.Canceled, Statement: &gorm.Statement{ConnPool: new(sql.Tx)}},
+			want: context.Canceled,
+		},
+		{name: "*sql.Tx", db: &gorm.DB{Statement: &gorm.Statement{ConnPool: new(sql.Tx)}}, pass: true},
+		{name: "PreparedStmt 事务", db: &gorm.DB{Statement: &gorm.Statement{ConnPool: &gorm.PreparedStmtTX{}}}, pass: true},
+	}
+	for _, c := range cases {
+		err := s.Insert(ctx, c.db, nil)
+		if (err == nil) != c.pass {
+			t.Errorf("%s: err = %v, want pass = %v", c.name, err, c.pass)
+			continue
+		}
+		if c.want != nil && !errors.Is(err, c.want) {
+			t.Errorf("%s: err = %v, want 包裹 %v", c.name, err, c.want)
+		}
+		if c.want == nil && !c.pass && (err == nil || !strings.Contains(err.Error(), "outbox: ")) {
+			t.Errorf("%s: err = %v, 缺少 outbox: 前缀", c.name, err)
+		}
+	}
+}
+
 // TestStoreArgumentValidation 验证入参边界：非法 ClaimQuery、空 ID 删除/重放与空 Insert。
 func TestStoreArgumentValidation(t *testing.T) {
 	db, _ := setupTable(t)
@@ -488,7 +535,7 @@ func TestStoreArgumentValidation(t *testing.T) {
 	if n, err := s.Requeue(ctx, db, nil); err != nil || n != 0 {
 		t.Fatalf("Requeue(nil) = %d, %v", n, err)
 	}
-	if err := s.Insert(ctx, db, nil); err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error { return s.Insert(ctx, tx, nil) }); err != nil {
 		t.Fatalf("Insert(nil) = %v", err)
 	}
 }
@@ -502,9 +549,11 @@ func TestInsertRows(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	if err := s.Insert(ctx, db, []Model{
-		{Route: "r", Payload: []byte("a")},
-		{Route: "r", Payload: []byte("b")},
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return s.Insert(ctx, tx, []Model{
+			{Route: "r", Payload: []byte("a")},
+			{Route: "r", Payload: []byte("b")},
+		})
 	}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
@@ -524,6 +573,35 @@ func TestInsertRows(t *testing.T) {
 		if row.ScheduledAt.IsZero() || time.Since(row.ScheduledAt) > time.Minute {
 			t.Fatalf("scheduled_at 应由 DB 默认值 CURRENT_TIMESTAMP(3) 生成, 实际 %v", row.ScheduledAt)
 		}
+	}
+}
+
+// TestInsertWithPreparedStmtTransaction 是集成测试：开启 PrepareStmt 后 db.Transaction 传入的
+// 句柄是 *gorm.PreparedStmtTX，Insert 必须接受并真正落库（文档承诺支持）。
+func TestInsertWithPreparedStmtTransaction(t *testing.T) {
+	db, table := setupTable(t)
+	s := mustStore(t, table)
+	ctx := context.Background()
+
+	stmtDB := db.Session(&gorm.Session{PrepareStmt: true})
+	var pool any
+	err := stmtDB.Transaction(func(tx *gorm.DB) error {
+		pool = tx.Statement.ConnPool
+		return s.Insert(ctx, tx, []Model{{Route: "r", Payload: []byte("p")}})
+	})
+	if err != nil {
+		t.Fatalf("PrepareStmt 事务 Insert: %v", err)
+	}
+	if _, ok := pool.(*gorm.PreparedStmtTX); !ok {
+		t.Fatalf("PrepareStmt 事务的 ConnPool = %T, 期望 *gorm.PreparedStmtTX", pool)
+	}
+
+	var cnt int64
+	if err := db.Table(table).Where("payload = ?", []byte("p")).Count(&cnt).Error; err != nil {
+		t.Fatalf("读取落库结果: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("PrepareStmt 事务落库行数 = %d, want 1", cnt)
 	}
 }
 
@@ -739,7 +817,14 @@ func TestStoreCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := s.Insert(ctx, db, []Model{{Route: "r", Payload: []byte("b")}}); err == nil {
+	// Begin 用未取消的 ctx，让错误真正来自 Insert 而不是事务开启。
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("Begin: %v", tx.Error)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.Insert(ctx, tx, []Model{{Route: "r", Payload: []byte("b")}}); err == nil {
 		t.Error("Insert 应返回 ctx 错误")
 	}
 	if _, err := s.Claim(ctx, db, &ClaimQuery{Route: "r", Limit: 1, Lease: time.Minute}); err == nil {

@@ -70,17 +70,12 @@ func (w *Writer) Requeue(ctx context.Context, db *gorm.DB, ids ...int64) (int64,
 
 // Insert 在 tx 里插入一条或多条消息。ctx 不能为 nil。
 //
-// tx 必须是进行中的事务句柄：nil 会被拒绝（空批次也一样），但库不检查它是否真在事务里；传普通 db
-// 不报错，只会写出幽灵消息，原子性由调用方保证。scheduled_at 由列默认值
-// CURRENT_TIMESTAMP(3) 生成；本方法不返回生成的 ID。
+// tx 必须是进行中的事务句柄（空批次也一样）：nil、普通 db 与 Begin 失败的句柄都会被拒绝，
+// 开启 PrepareStmt 的事务句柄同样接受。db.Connection 回调里拿到的是单连接而不是事务，
+// 同样会被拒绝；事务请统一走 db.Transaction。原子性由调用方的事务边界保证。
+// scheduled_at 由列默认值 CURRENT_TIMESTAMP(3) 生成；本方法不返回生成的 ID。
 func (w *Writer) Insert(ctx context.Context, tx *gorm.DB, msgs ...*message.Message) error {
-	if tx == nil {
-		return errors.New("outbox: Insert 的 tx 不能为 nil")
-	}
-	if len(msgs) == 0 {
-		return nil
-	}
-
+	// tx 的非 nil 与事务句柄检查统一交给 store.Insert 一处维护。
 	models := make([]store.Model, len(msgs))
 	for i, msg := range msgs {
 		if msg == nil {

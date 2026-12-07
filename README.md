@@ -256,7 +256,7 @@ and [`config/drainer.yaml`](config/drainer.yaml). The library does not read thes
 
 | Misuse | Consequence | Caught |
 | --- | --- | --- |
-| `Insert(ctx, db, msg)` with a plain db | Ghost message: committed while the business row rolls back | `nil` is rejected; whether the handle is really a transaction is not checked at runtime, so the contract must be followed |
+| `Insert(ctx, db, msg)` with a plain db | Fails fast; the check cannot spot a transaction from another DB instance, which still writes a ghost message: committed while the business row rolls back | `nil` and non-transaction handles are rejected; pass the `tx` from `db.Transaction` (PrepareStmt supported) |
 | `Insert` with a transaction from another database instance | No cross-database atomicity; the message can commit independently | No; same-database atomicity is the caller responsibility |
 | `Insert` after the transaction committed | Back to dual writes; a database success with an outbox failure loses the message | No, code review only |
 | `write.Config.Table` differs from `drain.Config.Table` | Writing table A while the Drainer watches table B, nothing is delivered | No, compare Writer/Drainer startup logs (both print `table`) |

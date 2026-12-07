@@ -140,7 +140,7 @@ func main() {
 
 | 规则 | 违反的后果 |
 | --- | --- |
-| `Insert(ctx, tx, ...)` 必须在业务事务内，传 `db.Transaction` 回调里的 `tx` | 库不检查句柄是否为事务；绕过事务则回滚后留下幽灵消息 |
+| `Insert(ctx, tx, ...)` 必须在业务事务内，传 `db.Transaction` 回调里的 `tx` | 普通 db 会被 `Insert` 拒绝；绕过事务契约仍可能在业务回滚后留下幽灵消息 |
 | Writer 与 Drainer 的 `Table` 必须相同 | 写 A 表、投 B 表，消息永远不投递，且没有报错 |
 | `Message.Route` 必须与 Drainer 的 `Config.Route` 匹配（按列 collation 比较） | 不匹配则该 route 不被领取；一个 Drainer 只认一个 route |
 | `Publisher.Publish` 返回与 `msgs` 等长、下标一一对应的错误切片 | 归因错位：成功的消息被重试，失败的消息被删除 |

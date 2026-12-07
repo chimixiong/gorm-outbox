@@ -60,9 +60,10 @@ if err != nil {
 
 要点：
 
-- `tx` 必须是正在进行中的事务句柄。传 `nil` 会返回 error，但"是不是真的处在事务里"库不做运行时检查：
-  传普通 `db` 不报错，只会写出幽灵消息、跨库事务也没有原子性。原子性由调用方与事务边界保证。
-- 一次可传多条消息，同一事务内原子写入。`tx` 非 nil 时空切片直接返回 nil；`tx` 为 nil 时即使是空切片也报错。
+- `tx` 必须是正在进行中的事务句柄。传 `nil`、普通 `db` 或 `Begin` 失败的句柄都会返回 error：
+  `Begin` 失败时返回其携带的错误。事务检查接受实现 `gorm.TxCommitter` 的 `ConnPool`，兼容
+  `*sql.Tx` 与开启 `PrepareStmt` 的事务句柄。原子性仍由调用方与事务边界保证。
+- 一次可传多条消息，同一事务内原子写入。事务句柄正确时空切片直接返回 nil；`tx` 为 nil 或非事务句柄时即使空切片也报错。
 - 任一条消息校验失败，整次 `Insert` 返回 error；调用方应把 error 返回给事务回调以回滚。
 - `Insert` 不写 `scheduled_at`，首投时间由列默认值 `CURRENT_TIMESTAMP(3)` 生成；不要依赖应用时钟。
 - 不要把业务写入放到 `Insert` 之后另起事务，否则又回到双写问题。
@@ -124,8 +125,8 @@ n, err := w.Requeue(ctx, db, ids...)
 
 | 写法 | 问题 |
 | --- | --- |
-| `w.Insert(ctx, db, msg)` | 库不检查；普通 db 会写出幽灵消息 |
-| `tx := db.Begin(); ...; w.Insert(ctx, someDB, msg)` | 事务句柄丢失，可能写到自动提交连接 |
+| `w.Insert(ctx, db, msg)` | 普通 db 会被拒绝；不要依赖报错兜底，必须传事务句柄 |
+| `tx := db.Begin(); ...; w.Insert(ctx, someDB, msg)` | 事务句柄丢失；传普通 db 会报错 |
 | 事务提交后再 `Insert` | 回到双写；事务成功但插入失败时消息丢失 |
 | 每条消息一个事务 | 失去与业务写入的原子性，且吞吐差 |
 | 用 outbox 存大文件/图片 | 超过 `MaxPayload`，或把表撑大、拖慢 Claim |

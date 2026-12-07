@@ -4,6 +4,19 @@ English | [简体中文](CHANGELOG_zh-CN.md)
 
 Versions follow SemVer. During 0.x, minor releases may change the API; check this file before upgrading.
 
+## v0.4.0
+
+Adds a runtime transaction check to `Writer.Insert`. One behavior change, see the migration note.
+
+### Changed
+
+- `Writer.Insert` now rejects non-transaction handles at runtime: `nil`, a plain `*gorm.DB` such as the
+  root handle from `gorm.Open`, and a handle whose `Begin` already failed all return an error, including
+  for empty batches. The check accepts any `ConnPool` implementing `gorm.TxCommitter`, so `*sql.Tx` and
+  the `*gorm.PreparedStmtTX` used with `PrepareStmt` keep working. Migration: pass the `tx` from
+  `db.Transaction`; call sites that passed the root `db` used to insert rows outside the business
+  transaction (ghost messages) and now fail.
+
 ## v0.3.1
 
 ### Fixed

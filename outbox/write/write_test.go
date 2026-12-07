@@ -3,6 +3,7 @@ package write
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -130,11 +131,34 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
-// fakeTx 返回只用于触发校验、不会真正执行 SQL 的句柄。
+// errFakeCommitter 是 fakeCommitter 上任何 SQL 调用的返回错误。
+var errFakeCommitter = errors.New("fakeCommitter: 不执行 SQL")
+
+// fakeCommitter 是只用于单元测试的伪事务句柄：实现 gorm.ConnPool 与 gorm.TxCommitter，
+// 让提前返回的路径能通过 Insert 的事务检查。fakeTx 没有 Dialector，真正建 SQL 会失败，
+// 所以它只适用于“不该碰到数据库”的用例。
+type fakeCommitter struct{}
+
+func (fakeCommitter) Commit() error   { return errFakeCommitter }
+func (fakeCommitter) Rollback() error { return errFakeCommitter }
+
+func (fakeCommitter) PrepareContext(context.Context, string) (*sql.Stmt, error) {
+	return nil, errFakeCommitter
+}
+
+func (fakeCommitter) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	return nil, errFakeCommitter
+}
+
+func (fakeCommitter) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, errFakeCommitter
+}
+
+func (fakeCommitter) QueryRowContext(context.Context, string, ...any) *sql.Row { return nil }
+
+// fakeTx 返回只用于触发校验、不会真正执行 SQL 的事务句柄。
 func fakeTx() *gorm.DB {
-	// 仅用于让 Insert 在消息校验阶段提前返回；任何真正的 Create 都会在 nil *sql.Tx 上 panic。
-	var tx *sql.Tx
-	return &gorm.DB{Statement: &gorm.Statement{ConnPool: tx}}
+	return &gorm.DB{Config: &gorm.Config{}, Statement: &gorm.Statement{ConnPool: fakeCommitter{}}}
 }
 
 // TestWriterInsertEmptyMessages 验证空消息直接返回 nil，不访问数据库。
@@ -148,7 +172,23 @@ func TestWriterInsertEmptyMessages(t *testing.T) {
 	}
 }
 
-// TestWriterInsertEmptyBatchNilTx 验证空批次也不能绕过 nil 事务句柄校验。
+// TestWriterInsertRejectsPlainDB 验证公开 API 拒绝普通 db：非空批次与空批次一样报错。
+func TestWriterInsertRejectsPlainDB(t *testing.T) {
+	w, err := newTestWriter("orders_outbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainDB := &gorm.DB{Config: &gorm.Config{}, Statement: &gorm.Statement{ConnPool: &sql.DB{}}}
+	msg := message.NewMessage([]byte("x"), message.WithRoute("r"))
+	if err := w.Insert(context.Background(), plainDB, msg); err == nil {
+		t.Fatal("普通 db 应报错")
+	}
+	if err := w.Insert(context.Background(), plainDB); err == nil {
+		t.Fatal("普通 db + 空批次也应报错")
+	}
+}
+
+// TestWriterInsertEmptyBatchNilTx 验证空批次与普通批次都不能绕过 nil 事务句柄校验。
 func TestWriterInsertEmptyBatchNilTx(t *testing.T) {
 	w, err := newTestWriter("orders_outbox")
 	if err != nil {
@@ -156,6 +196,11 @@ func TestWriterInsertEmptyBatchNilTx(t *testing.T) {
 	}
 	if err := w.Insert(context.Background(), nil); err == nil {
 		t.Fatal("空批次 + nil tx 应报错")
+	}
+	// 非空批次也必须先撞上 tx 校验，错误信息由 store.Insert 一处给出。
+	msg := message.NewMessage([]byte("x"), message.WithRoute("r"))
+	if err := w.Insert(context.Background(), nil, msg); err == nil || !strings.Contains(err.Error(), "tx 不能为 nil") {
+		t.Fatalf("非空批次 + nil tx 应报 tx 错误: %v", err)
 	}
 }
 
@@ -177,7 +222,7 @@ func TestWriterInsertValidatesAllBeforeWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	valid := message.NewMessage([]byte("x"), message.WithRoute("r"))
-	// fakeTx 的 ConnPool 为 nil，一旦执行 SQL 会 panic；非法批次必须在写库前返回。
+	// fakeTx 没有 Dialector，非法批次必须在建 SQL 之前返回。
 	if err := w.Insert(context.Background(), fakeTx(), valid, nil); err == nil {
 		t.Fatal("包含 nil Message 的批次应报错")
 	}

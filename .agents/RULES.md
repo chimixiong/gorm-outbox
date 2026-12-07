@@ -35,8 +35,8 @@
 
 ## 三、写侧与投递侧
 
-13. **`Writer.Insert` 必须由调用方传入真实事务句柄**。库不做运行时检查，不得为方便自动 `Begin`。
-    业务写入与 outbox 写入必须同事务提交/回滚。
+13. **`Writer.Insert` 必须由调用方传入真实事务句柄**。`Insert` 检查 `ConnPool` 是否实现
+    `gorm.TxCommitter`，普通 db 直接报错；不得为方便自动 `Begin`。业务写入与 outbox 写入必须同事务提交/回滚。
 14. **不要重新引入唤醒/推送机制**。当前投递只靠 `IdleInterval` 轮询；如需加回 Notifier/Subscriber，
     先说明延迟收益与运维成本并征求确认，同时更新语义表、CHANGELOG 与 skill。
 15. **`Config.Validate` 是默认值与校验的唯一入口**。构造函数、SQL 层、示例都不得再补默认值或

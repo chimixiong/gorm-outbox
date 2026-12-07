@@ -71,7 +71,7 @@ make test-integration
    `DATE_ADD`。不要用应用时钟写首投时间。
 7. **attempts 栅栏**：Claim 时自增，`RetryLater` / `DeadLetter` 的 UPDATE 必须带 `attempts` 相等条件；
    成功删除不加栅栏（幂等）。
-8. **写侧要求调用方传真实事务句柄**（库不做运行时检查）；Writer 只写表，不负责唤醒，投递靠轮询。
+8. **写侧要求调用方传真实事务句柄**（`Insert` 检查 `ConnPool` 是否实现 `gorm.TxCommitter`，普通 db 直接报错）；Writer 只写表，不负责唤醒，投递靠轮询。
 9. **投递侧不信任 Publisher**：结果切片短了按失败补齐、超长忽略、panic 转成该批错误；下游故障
    永远不让 `Run` 返回。写回失败不回滚投递，靠租约过期恢复。
 10. **语义承诺不可悄悄扩大**：at-least-once、无序、不去重、成功即删、只有轮询、`ScheduledAt`

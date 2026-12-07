@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -36,12 +38,26 @@ func NewStore(cfg *Config) (*Store, error) {
 
 // Insert 在调用方的事务里批量插入消息行，返回 error 由调用方决定提交还是回滚。
 //
-// tx 必须是进行中的事务句柄，库不检查它是否真在事务里，由调用方保证。
-// scheduled_at 由列默认值 CURRENT_TIMESTAMP(3) 生成。本层只做 SQL 不做校验，
-// Route/Payload/Headers 的合法性在 write 侧。
+// tx 必须是进行中的事务句柄：nil、普通 db、Begin 失败的句柄与无 Statement 的句柄都会被拒绝，
+// 空批次也不放宽。tx.Error 非 nil（典型是 db.Begin() 失败）时直接返回该错误：它只说明
+// 句柄已带错，不保证事务本身还能继续使用。
+// 检查依据是 ConnPool 是否实现 gorm.TxCommitter，兼容 *sql.Tx 与开启 PrepareStmt 的
+// *gorm.PreparedStmtTX；包在接口里的 nil 指针也拒绝，否则 Create 会 panic 而不是返回 error。
+// scheduled_at 由列默认值 CURRENT_TIMESTAMP(3) 生成。本层只做 SQL 与事务句柄检查，
+// 不校验消息内容；Route/Payload/Headers 的合法性在 write 侧。
 func (s *Store) Insert(ctx context.Context, tx *gorm.DB, models []Model) error {
 	if tx == nil {
 		return errors.New("outbox: Insert 的 tx 不能为 nil")
+	}
+	if tx.Statement == nil {
+		return errors.New("outbox: Insert 的 tx 不是有效的 GORM 句柄")
+	}
+	if tx.Error != nil {
+		return fmt.Errorf("outbox: Insert 的 tx 已出错: %w", tx.Error)
+	}
+	cp, ok := tx.Statement.ConnPool.(gorm.TxCommitter)
+	if !ok || isNilCommitter(cp) {
+		return errors.New("outbox: Insert 的 tx 必须是事务句柄（请传 db.Transaction 回调里的 tx）")
 	}
 	if len(models) == 0 {
 		return nil
@@ -49,6 +65,20 @@ func (s *Store) Insert(ctx context.Context, tx *gorm.DB, models []Model) error {
 	return tx.WithContext(ctx).Table(s.quoted).
 		Omit(ModelColumn.ScheduledAt).
 		Create(&models).Error
+}
+
+// isNilCommitter 判断事务句柄是不是包在接口里的 nil 指针。Begin 失败会设置 tx.Error，
+// 已由 Insert 先行拦截；这里只防御调用方手工传入的 typed-nil 指针（如 (*sql.Tx)(nil)
+// 或 (*gorm.PreparedStmtTX)(nil)），类型断言能过，但后续执行 SQL 会 panic。
+// 判定方式与 GORM 的 Commit/Rollback 一致。
+func isNilCommitter(cp gorm.TxCommitter) bool {
+	v := reflect.ValueOf(cp)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.UnsafePointer:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // ClaimQuery 是 Claim 的输入。
@@ -103,7 +133,10 @@ func (s *Store) Claim(ctx context.Context, db *gorm.DB, q *ClaimQuery) ([]*messa
 		}
 
 		var rows []Model
-		if err := query.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+		if err := query.Clauses(clause.Locking{
+			Strength: clause.LockingStrengthUpdate,
+			Options:  clause.LockingOptionsSkipLocked,
+		}).
 			Limit(q.Limit).Find(&rows).Error; err != nil {
 			return err
 		}

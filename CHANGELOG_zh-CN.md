@@ -4,6 +4,18 @@
 
 版本号遵循 SemVer。0.x 阶段小版本之间可能有 API 调整，升级前请对照本文件。
 
+## v0.4.0
+
+给 `Writer.Insert` 加上事务句柄的运行时检查。一处行为变更，迁移方式见下。
+
+### 变更
+
+- `Writer.Insert` 现在会在运行时拒绝非事务句柄：`nil`、普通 `*gorm.DB`（如 `gorm.Open` 的根句柄）、
+  以及 `Begin` 已失败的句柄都会报错，空批次也一样。检查接受实现 `gorm.TxCommitter` 的 `ConnPool`，
+  因此 `*sql.Tx` 与开启 `PrepareStmt` 时的 `*gorm.PreparedStmtTX` 都不受影响。迁移方式：传
+  `db.Transaction` 回调里的 `tx`；原先传根 `db` 的调用点会在业务事务之外写行（幽灵消息），
+  升级后会直接报错。
+
 ## v0.3.1
 
 ### 修复
